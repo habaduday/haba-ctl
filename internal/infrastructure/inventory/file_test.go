@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/inventory"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/inventory"
 )
 
 // testServer returns a fully populated server entry.
@@ -24,19 +24,120 @@ func testServer(name string) domain.Server {
 	}
 }
 
-func TestFileInventory_WhenNoServerAdded_ThenListIsEmpty(t *testing.T) {
-	// Given
-	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+// skipIfRoot skips the test when it runs as root, with the given reason.
+func skipIfRoot(t *testing.T, reason string) {
+	t.Helper()
 
-	// When
-	servers, err := inv.List(context.Background())
+	if os.Geteuid() == 0 {
+		t.Skip(reason)
+	}
+}
 
-	// Then
-	require.NoError(t, err)
-	assert.Empty(t, servers)
+func TestFileInventory_HandlesAnEmptyList(t *testing.T) {
+	t.Parallel()
+
+	t.Run("when_no_server_was_added_then_the_list_is_empty", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+
+		// When
+		servers, err := inv.List(context.Background())
+
+		// Then
+		require.NoError(t, err)
+		assert.Empty(t, servers)
+	})
+
+	t.Run("when_the_name_is_unknown_then_get_update_and_remove_report_not_found", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+		ctx := context.Background()
+
+		// When
+		_, getErr := inv.Get(ctx, "missing")
+		_, listErr := inv.List(ctx)
+		updateErr := inv.Update(ctx, testServer("missing"))
+		removeErr := inv.Remove(ctx, "missing")
+
+		// Then
+		require.NoError(t, listErr)
+		assert.ErrorIs(t, getErr, domain.ErrServerNotFound)
+		assert.ErrorIs(t, updateErr, domain.ErrServerNotFound)
+		assert.ErrorIs(t, removeErr, domain.ErrServerNotFound)
+	})
+}
+
+func TestFileInventory_ManagesStoredServers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("when_a_duplicate_name_is_added_then_the_error_is_reported_and_the_entry_is_unchanged", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+		ctx := context.Background()
+		require.NoError(t, inv.Add(ctx, testServer("proxy-1")))
+
+		// When
+		err := inv.Add(ctx, testServer("proxy-1"))
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrServerExists)
+		servers, listErr := inv.List(ctx)
+		require.NoError(t, listErr)
+		require.Len(t, servers, 1)
+		assert.Equal(t, testServer("proxy-1"), servers[0])
+	})
+
+	t.Run("when_a_server_is_removed_then_only_that_server_is_gone", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+		ctx := context.Background()
+		require.NoError(t, inv.Add(ctx, testServer("proxy-1")))
+		require.NoError(t, inv.Add(ctx, testServer("proxy-2")))
+
+		// When
+		err := inv.Remove(ctx, "proxy-1")
+
+		// Then
+		require.NoError(t, err)
+		servers, listErr := inv.List(ctx)
+		require.NoError(t, listErr)
+		require.Len(t, servers, 1)
+		assert.Equal(t, "proxy-2", servers[0].Name)
+	})
+
+	t.Run("when_a_server_is_updated_then_its_fields_are_replaced", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+		ctx := context.Background()
+		require.NoError(t, inv.Add(ctx, testServer("proxy-1")))
+		want := testServer("proxy-1")
+		want.PinnedKey = "ssh-ed25519 AAAA key comment"
+		want.Token = "secret-token"
+
+		// When
+		err := inv.Update(ctx, want)
+		got, getErr := inv.Get(ctx, "proxy-1")
+
+		// Then
+		require.NoError(t, err)
+		require.NoError(t, getErr)
+		assert.Equal(t, want, got)
+	})
 }
 
 func TestFileInventory_WhenServerAdded_ThenReadBackFromAnotherInstance(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	path := filepath.Join(t.TempDir(), "habapm", "config.json")
 	inv := inventory.New(path)
@@ -51,80 +152,12 @@ func TestFileInventory_WhenServerAdded_ThenReadBackFromAnotherInstance(t *testin
 	assert.Equal(t, want, got)
 }
 
-func TestFileInventory_WhenDuplicateNameAdded_ThenErrorAndEntryUnchanged(t *testing.T) {
-	// Given
-	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
-	ctx := context.Background()
-	require.NoError(t, inv.Add(ctx, testServer("proxy-1")))
-
-	// When
-	err := inv.Add(ctx, testServer("proxy-1"))
-
-	// Then
-	require.ErrorIs(t, err, domain.ErrServerExists)
-	servers, listErr := inv.List(ctx)
-	require.NoError(t, listErr)
-	require.Len(t, servers, 1)
-	assert.Equal(t, testServer("proxy-1"), servers[0])
-}
-
-func TestFileInventory_WhenServerRemoved_ThenOnlyThatServerIsGone(t *testing.T) {
-	// Given
-	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
-	ctx := context.Background()
-	require.NoError(t, inv.Add(ctx, testServer("proxy-1")))
-	require.NoError(t, inv.Add(ctx, testServer("proxy-2")))
-
-	// When
-	err := inv.Remove(ctx, "proxy-1")
-
-	// Then
-	require.NoError(t, err)
-	servers, listErr := inv.List(ctx)
-	require.NoError(t, listErr)
-	require.Len(t, servers, 1)
-	assert.Equal(t, "proxy-2", servers[0].Name)
-}
-
-func TestFileInventory_WhenUnknownNameUsed_ThenNotFound(t *testing.T) {
-	// Given
-	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
-	ctx := context.Background()
-
-	// When
-	_, getErr := inv.Get(ctx, "missing")
-	_, listErr := inv.List(ctx)
-	updateErr := inv.Update(ctx, testServer("missing"))
-	removeErr := inv.Remove(ctx, "missing")
-
-	// Then
-	require.NoError(t, listErr)
-	assert.ErrorIs(t, getErr, domain.ErrServerNotFound)
-	assert.ErrorIs(t, updateErr, domain.ErrServerNotFound)
-	assert.ErrorIs(t, removeErr, domain.ErrServerNotFound)
-}
-
-func TestFileInventory_WhenServerUpdated_ThenFieldsAreReplaced(t *testing.T) {
-	// Given
-	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
-	ctx := context.Background()
-	require.NoError(t, inv.Add(ctx, testServer("proxy-1")))
-	want := testServer("proxy-1")
-	want.PinnedKey = "ssh-ed25519 AAAA key comment"
-	want.Token = "secret-token"
-
-	// When
-	err := inv.Update(ctx, want)
-	got, getErr := inv.Get(ctx, "proxy-1")
-
-	// Then
-	require.NoError(t, err)
-	require.NoError(t, getErr)
-	assert.Equal(t, want, got)
-}
-
 func TestFileInventory_WhenWritten_ThenFileAndDirectoryAreUserOnly(t *testing.T) {
+	t.Parallel()
+
 	// Given
+	// The directory mode passes through the process umask, so only an
+	// owner-clearing umask could fail the 0700 assertion.
 	dir := t.TempDir()
 	inv := inventory.New(filepath.Join(dir, "habapm", "config.json"))
 
@@ -141,6 +174,8 @@ func TestFileInventory_WhenWritten_ThenFileAndDirectoryAreUserOnly(t *testing.T)
 }
 
 func TestFileInventory_WhenWritten_ThenOnlyTheListFileIsLeft(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	dir := t.TempDir()
 	inv := inventory.New(filepath.Join(dir, "config.json"))
@@ -163,13 +198,10 @@ func TestFileInventory_WhenWritten_ThenOnlyTheListFileIsLeft(t *testing.T) {
 }
 
 func TestFileInventory_WhenRewriteFails_ThenPreviousListIsKept(t *testing.T) {
-	// A read-only directory holds back the temporary file, and root ignores
-	// the directory mode, so the test needs an unprivileged user.
-	if os.Geteuid() == 0 {
-		t.Skip("root may write to a read-only directory, so the rewrite succeeds")
-	}
+	t.Parallel()
 
 	// Given
+	skipIfRoot(t, "root may write to a read-only directory, so the rewrite succeeds")
 	dir := t.TempDir()
 	inv := inventory.New(filepath.Join(dir, "config.json"))
 	ctx := context.Background()
@@ -189,39 +221,45 @@ func TestFileInventory_WhenRewriteFails_ThenPreviousListIsKept(t *testing.T) {
 	assert.Equal(t, want, got, "the previous list must be kept")
 }
 
-func TestDefaultPath_WhenXDGConfigHomeSet_ThenUnderThatDirectory(t *testing.T) {
-	// Given
-	t.Setenv("XDG_CONFIG_HOME", "/custom/config")
+// TestDefaultPath_ResolvesTheUserConfigurationDirectory is serial: every
+// member arranges the process environment with t.Setenv.
+//
+//nolint:paralleltest // t.Setenv cannot run in parallel tests
+func TestDefaultPath_ResolvesTheUserConfigurationDirectory(t *testing.T) {
+	t.Run("when_xdg_config_home_is_set_then_the_path_is_under_that_directory", func(t *testing.T) {
+		// Given
+		t.Setenv("XDG_CONFIG_HOME", "/custom/config")
 
-	// When
-	path, err := inventory.DefaultPath()
+		// When
+		path, err := inventory.DefaultPath()
 
-	// Then
-	require.NoError(t, err)
-	assert.Equal(t, filepath.Join("/custom/config", "habapm", "config.json"), path)
-}
+		// Then
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join("/custom/config", "habapm", "config.json"), path)
+	})
 
-func TestDefaultPath_WhenXDGConfigHomeNotSet_ThenUnderDotConfig(t *testing.T) {
-	// Given
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("HOME", "/home/tester")
+	t.Run("when_xdg_config_home_is_unset_then_the_path_is_under_home_dot_config", func(t *testing.T) {
+		// Given
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("HOME", "/home/tester")
 
-	// When
-	path, err := inventory.DefaultPath()
+		// When
+		path, err := inventory.DefaultPath()
 
-	// Then
-	require.NoError(t, err)
-	assert.Equal(t, filepath.Join("/home/tester", ".config", "habapm", "config.json"), path)
-}
+		// Then
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join("/home/tester", ".config", "habapm", "config.json"), path)
+	})
 
-func TestDefaultPath_WhenNoConfigDirectoryKnown_ThenError(t *testing.T) {
-	// Given
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("HOME", "")
+	t.Run("when_no_config_directory_is_known_then_an_error_is_returned", func(t *testing.T) {
+		// Given
+		t.Setenv("XDG_CONFIG_HOME", "")
+		t.Setenv("HOME", "")
 
-	// When
-	_, err := inventory.DefaultPath()
+		// When
+		_, err := inventory.DefaultPath()
 
-	// Then
-	require.Error(t, err)
+		// Then
+		require.Error(t, err)
+	})
 }
