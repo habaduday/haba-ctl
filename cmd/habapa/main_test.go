@@ -19,10 +19,10 @@ import (
 
 	"github.com/habaduday/go-lib/config"
 
-	"github.com/habaduday/haba-proxy/internal/application/api"
-	"github.com/habaduday/haba-proxy/internal/application/api/gen"
-	"github.com/habaduday/haba-proxy/internal/domain"
-	domaintest "github.com/habaduday/haba-proxy/internal/domain/testutil"
+	"github.com/habaduday/haba-ctl/internal/application/api"
+	"github.com/habaduday/haba-ctl/internal/application/api/gen"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	domaintest "github.com/habaduday/haba-ctl/internal/domain/testutil"
 )
 
 const testToken = "secret-token"
@@ -66,17 +66,51 @@ func startHTTPServer(t *testing.T, goLibCfg *config.Config, service domain.JobSe
 		<-stop //nolint:errcheck // wait for the server goroutine to exit
 	})
 
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", goLibCfg.API.Port)
+	addr := fmt.Sprintf("127.0.0.1:%d", goLibCfg.API.Port)
+	waitReachable(t, addr)
+
+	return fmt.Sprintf("http://%s", addr)
+}
+
+// waitReachable waits until a TCP connection to addr succeeds.
+func waitReachable(t *testing.T, addr string) {
+	t.Helper()
+
 	require.Eventually(t, func() bool {
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", goLibCfg.API.Port), 50*time.Millisecond)
+		conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
 		if err != nil {
 			return false
 		}
 		_ = conn.Close()
 		return true
 	}, 2*time.Second, 10*time.Millisecond)
+}
 
-	return baseURL
+// waitUnreachable waits until dialing addr stops succeeding.
+func waitUnreachable(t *testing.T, addr string) {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+		if err != nil {
+			return true
+		}
+		_ = conn.Close()
+		return false
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+// awaitRunResult waits for the result of runContext on done and fails the
+// test when it does not arrive within the timeout.
+func awaitRunResult(t *testing.T, done <-chan error, timeout time.Duration) {
+	t.Helper()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(timeout):
+		t.Fatal("agent did not stop after context cancellation")
+	}
 }
 
 func doRequest(t *testing.T, method, url, token, contentType, body string) (*http.Response, []byte) {
@@ -101,71 +135,74 @@ func doRequest(t *testing.T, method, url, token, contentType, body string) (*htt
 	return resp, data
 }
 
-func TestHTTPServer_WhenPingWithoutToken_ThenMatchesOpenAPISchema(t *testing.T) {
+// TestHTTPServer_ServesPublicEndpoints is serial: it binds a real port chosen
+// by freePort, and parallel tests could get the same port.
+//
+//nolint:paralleltest // binds a real port chosen by freePort; parallel tests could get the same port
+func TestHTTPServer_ServesPublicEndpoints(t *testing.T) {
 	// Given
 	service := domaintest.NewMockJobService(t)
 	baseURL := startHTTPServer(t, testGoLibConfig(freePort(t)), service)
 
-	// When
-	resp, body := doRequest(t, http.MethodGet, baseURL+"/ping", "", "", "")
+	t.Run("when_ping_is_requested_without_a_token_then_the_response_matches_the_openapi_schema", func(t *testing.T) {
+		// When
+		resp, body := doRequest(t, http.MethodGet, baseURL+"/ping", "", "", "")
 
-	// Then
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	var ping gen.PingResponse
-	require.NoError(t, ping.Decode(jx.DecodeBytes(body)))
-	assert.Equal(t, "available", ping.Status)
-	assert.Equal(t, "habapa", ping.Service)
-	assert.Equal(t, domain.Version, ping.Version)
-	assert.NotEmpty(t, ping.Hostname)
+		// Then
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var ping gen.PingResponse
+		require.NoError(t, ping.Decode(jx.DecodeBytes(body)))
+		assert.Equal(t, "available", ping.Status)
+		assert.Equal(t, "habapa", ping.Service)
+		assert.Equal(t, domain.Version, ping.Version)
+		assert.NotEmpty(t, ping.Hostname)
+	})
+
+	t.Run("when_the_docs_are_requested_without_or_with_a_wrong_token_then_401_json_is_returned", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			path  string
+			token string
+		}{
+			{"when_the_docs_are_requested_without_a_token_then_401_json_is_returned", "/docs", ""},
+			{"when_the_docs_are_requested_with_a_wrong_token_then_401_json_is_returned", "/docs", "wrong"},
+			{"when_the_spec_is_requested_without_a_token_then_401_json_is_returned", "/docs/openapi.json", ""},
+			{"when_the_spec_is_requested_with_a_wrong_token_then_401_json_is_returned", "/docs/openapi.json", "wrong"},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				// When
+				resp, body := doRequest(t, http.MethodGet, baseURL+tt.path, tt.token, "", "")
+
+				// Then
+				require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+				var errBody map[string]string
+				require.NoError(t, json.Unmarshal(body, &errBody))
+				assert.Equal(t, "unauthorized", errBody["error"])
+			})
+		}
+	})
+
+	t.Run("when_the_docs_are_requested_with_a_token_then_200_is_returned", func(t *testing.T) {
+		// When
+		docsResp, _ := doRequest(t, http.MethodGet, baseURL+"/docs", testToken, "", "")
+		specResp, specBody := doRequest(t, http.MethodGet, baseURL+"/docs/openapi.json", testToken, "", "")
+
+		// Then
+		require.Equal(t, http.StatusOK, docsResp.StatusCode)
+		require.Equal(t, http.StatusOK, specResp.StatusCode)
+		var spec map[string]any
+		require.NoError(t, json.Unmarshal(specBody, &spec))
+		assert.Contains(t, spec, "openapi")
+	})
 }
 
-func TestHTTPServer_WhenDocsRequestedWithoutOrWithWrongToken_ThenReturns401JSON(t *testing.T) {
-	// Given
-	service := domaintest.NewMockJobService(t)
-	baseURL := startHTTPServer(t, testGoLibConfig(freePort(t)), service)
-
-	tests := []struct {
-		name  string
-		path  string
-		token string
-	}{
-		{"docs without token", "/docs", ""},
-		{"docs with wrong token", "/docs", "wrong"},
-		{"spec without token", "/docs/openapi.json", ""},
-		{"spec with wrong token", "/docs/openapi.json", "wrong"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// When
-			resp, body := doRequest(t, http.MethodGet, baseURL+tt.path, tt.token, "", "")
-
-			// Then
-			require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-			var errBody map[string]string
-			require.NoError(t, json.Unmarshal(body, &errBody))
-			assert.Equal(t, "unauthorized", errBody["error"])
-		})
-	}
-}
-
-func TestHTTPServer_WhenDocsRequestedWithToken_ThenReturns200(t *testing.T) {
-	// Given
-	service := domaintest.NewMockJobService(t)
-	baseURL := startHTTPServer(t, testGoLibConfig(freePort(t)), service)
-
-	// When
-	docsResp, _ := doRequest(t, http.MethodGet, baseURL+"/docs", testToken, "", "")
-	specResp, specBody := doRequest(t, http.MethodGet, baseURL+"/docs/openapi.json", testToken, "", "")
-
-	// Then
-	require.Equal(t, http.StatusOK, docsResp.StatusCode)
-	require.Equal(t, http.StatusOK, specResp.StatusCode)
-	var spec map[string]any
-	require.NoError(t, json.Unmarshal(specBody, &spec))
-	assert.Contains(t, spec, "openapi")
-}
-
+// TestHTTPServer_WhenAuthenticatedOperationAndJobRoutes_ThenTheyWork is
+// serial: it binds a real port chosen by freePort, and parallel tests could
+// get the same port.
+//
+//nolint:paralleltest // binds a real port chosen by freePort; parallel tests could get the same port
 func TestHTTPServer_WhenAuthenticatedOperationAndJobRoutes_ThenTheyWork(t *testing.T) {
 	// Given
 	service := domaintest.NewMockJobService(t)
@@ -198,6 +235,10 @@ func TestHTTPServer_WhenAuthenticatedOperationAndJobRoutes_ThenTheyWork(t *testi
 	assert.Equal(t, "job-1", fetched["id"])
 }
 
+// TestRunContext_WhenContextCanceled_ThenStopsServer is serial: it binds a
+// real port chosen by freePort, and parallel tests could get the same port.
+//
+//nolint:paralleltest // binds a real port chosen by freePort; parallel tests could get the same port
 func TestRunContext_WhenContextCanceled_ThenStopsServer(t *testing.T) {
 	// Given
 	port := freePort(t)
@@ -216,36 +257,16 @@ func TestRunContext_WhenContextCanceled_ThenStopsServer(t *testing.T) {
 		done <- runContext(ctx, cfg, goLibCfg, zap.NewNop())
 	}()
 
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-	require.Eventually(t, func() bool {
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 50*time.Millisecond)
-		if err != nil {
-			return false
-		}
-		_ = conn.Close()
-		return true
-	}, 2*time.Second, 10*time.Millisecond)
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	waitReachable(t, addr)
 
-	resp, _ := doRequest(t, http.MethodGet, baseURL+"/ping", "", "", "")
+	resp, _ := doRequest(t, http.MethodGet, fmt.Sprintf("http://%s/ping", addr), "", "", "")
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	// When
 	cancel()
 
 	// Then
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("agent did not stop after context cancellation")
-	}
-
-	require.Eventually(t, func() bool {
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 50*time.Millisecond)
-		if err != nil {
-			return true
-		}
-		_ = conn.Close()
-		return false
-	}, 2*time.Second, 10*time.Millisecond)
+	awaitRunResult(t, done, 3*time.Second)
+	waitUnreachable(t, addr)
 }
