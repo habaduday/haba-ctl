@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/habaduday/haba-proxy/internal/application/agentclient/gen"
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient/gen"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
 // startFn starts one operation with the generated client and returns the

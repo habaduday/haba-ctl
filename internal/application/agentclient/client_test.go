@@ -15,14 +15,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/sshx/sshxtest"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/sshx/sshxtest"
 )
 
 // fakeAgent is a minimal habapa agent HTTP API for the tests. It records the
 // requests it received and answers with scripted responses.
 type fakeAgent struct {
-	t *testing.T
 	s *httptest.Server
 
 	mu          sync.Mutex
@@ -48,7 +47,6 @@ func newFakeAgent(t *testing.T) *fakeAgent {
 	t.Helper()
 
 	f := &fakeAgent{
-		t:         t,
 		infoCode:  http.StatusOK,
 		startCode: http.StatusAccepted,
 		info: map[string]any{
@@ -88,6 +86,14 @@ func newFakeAgent(t *testing.T) *fakeAgent {
 	t.Cleanup(f.s.Close)
 
 	return f
+}
+
+// setVersion replaces the version the fake agent reports.
+func (f *fakeAgent) setVersion(version string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.info["version"] = version
 }
 
 // newClient returns a client whose requests travel through an in-process SSH
@@ -198,43 +204,53 @@ func outputOffset(r *http.Request) int {
 	return value
 }
 
-func TestNew_WhenRequestSentThroughTunnel_ThenTokenAndVersionHeadersSet(t *testing.T) {
-	// Given
-	f := newFakeAgent(t)
-	client := f.newClient(t, "secret-token")
+func TestNew_BuildsTheClient(t *testing.T) {
+	t.Parallel()
 
-	// When
-	info, err := client.Info(context.Background())
+	t.Run("when_a_request_travels_through_the_tunnel_then_it_carries_the_token_and_version_headers", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
-	assert.Equal(t, domain.Version, info.Version)
-	assert.Equal(t, "server-1", info.Hostname)
-	require.NotEmpty(t, f.authHeaders)
-	assert.Equal(t, "Bearer secret-token", f.authHeaders[0])
-	require.NotEmpty(t, f.versionHdrs)
-	assert.Equal(t, domain.Version, f.versionHdrs[0])
-	assert.True(t, strings.HasPrefix(f.s.URL, "http://127.0.0.1"), "the fake agent is reached through the tunnel")
+		// Given
+		f := newFakeAgent(t)
+		client := f.newClient(t, "secret-token")
+
+		// When
+		info, err := client.Info(context.Background())
+
+		// Then
+		require.NoError(t, err)
+		assert.Equal(t, domain.Version, info.Version)
+		assert.Equal(t, "server-1", info.Hostname)
+		require.NotEmpty(t, f.authHeaders)
+		assert.Equal(t, "Bearer secret-token", f.authHeaders[0])
+		require.NotEmpty(t, f.versionHdrs)
+		assert.Equal(t, domain.Version, f.versionHdrs[0])
+		assert.True(t, strings.HasPrefix(f.s.URL, "http://127.0.0.1"), "the fake agent is reached through the tunnel")
+	})
+
+	t.Run("when_the_client_is_built_then_no_client_or_transport_timeout_is_set", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		f := newFakeAgent(t)
+		client := f.newClient(t, "token")
+
+		// When
+		// Then
+		assert.Zero(t, client.httpClient.Timeout, "the client timeout must stay unset")
+		transport, ok := client.httpClient.Transport.(*versionTransport)
+		require.True(t, ok)
+		httpTransport, ok := transport.rt.(*http.Transport)
+		require.True(t, ok)
+		assert.Zero(t, httpTransport.ResponseHeaderTimeout)
+		assert.Zero(t, httpTransport.TLSHandshakeTimeout)
+		assert.Zero(t, httpTransport.ExpectContinueTimeout)
+	})
 }
 
-func TestNew_WhenBuilt_ThenNoClientOrTransportTimeout(t *testing.T) {
-	// Given
-	f := newFakeAgent(t)
-	client := f.newClient(t, "token")
+func TestClient_Info_WhenServerNeverAnswers_ThenContextDeadlineFails(t *testing.T) {
+	t.Parallel()
 
-	// When
-	// Then
-	assert.Zero(t, client.httpClient.Timeout, "the client timeout must stay unset")
-	transport, ok := client.httpClient.Transport.(*versionTransport)
-	require.True(t, ok)
-	httpTransport, ok := transport.rt.(*http.Transport)
-	require.True(t, ok)
-	assert.Zero(t, httpTransport.ResponseHeaderTimeout)
-	assert.Zero(t, httpTransport.TLSHandshakeTimeout)
-	assert.Zero(t, httpTransport.ExpectContinueTimeout)
-}
-
-func TestClient_WhenServerNeverAnswers_ThenContextDeadlineFails(t *testing.T) {
 	// Given a server that never answers
 	hang := make(chan struct{})
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
