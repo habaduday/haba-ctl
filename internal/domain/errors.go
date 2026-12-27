@@ -17,4 +17,8 @@ var (
 	ErrOperationNotFound = errors.New("operation not found")
 	// ErrRunnerShutdown is returned when new work is submitted after the runner has shut down.
 	ErrRunnerShutdown = errors.New("job runner is shut down")
+	// ErrServerExists is returned when a server with the same name is already in the inventory.
+	ErrServerExists = errors.New("server already exists")
+	// ErrServerNotFound is returned when the inventory has no server with the given name.
+	ErrServerNotFound = errors.New("server not found")
 )

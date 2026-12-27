@@ -32,6 +32,7 @@ This file provides guidance to agents when working with code in this repository.
 - `go test ./internal/pkg -run TestSpecific` - Run specific test in package
 - `go test -bench=. ./...` - Run benchmarks
 - `go test -timeout 30s ./...` - Set test timeout
+- `make test-e2e` - Run the end-to-end tests against a fresh server in Docker (needs Docker, builds `habapm` first; takes minutes)
 
 ### Lint/Format
 - `go fmt ./...` - Format all Go code
@@ -176,22 +177,36 @@ func TestCalculateTotal_WhenValidNumbersThenExpectedTotal(t *testing.T) {
 - Write meaningful Godoc comments
 
 ## Package Organization
-- `cmd/habapm/` - Control plane entry point (placeholder)
+- `cmd/habapm/` - Manager entry point: runs the command tree that `internal/application/cli` builds and prints the command errors
 - `cmd/habapa/` - Proxy agent entry point: configuration, server, graceful shutdown
 - `internal/` - Private application code
-- `internal/domain/` - Domain models, errors, services, repository interfaces, job runner, operations catalog
+- `internal/domain/` - Domain models, errors, services, repository interfaces, job runner, operations catalog, server entry model
 - `internal/application/api/` - ogen-generated HTTP layer, handlers, security handler, and router
 - `internal/application/api/gen/` - ogen-generated server code
+- `internal/application/cli/` - habapm command tree: server list, agent deploy, agent exec, agent status, agent forget-key
+- `internal/application/agentclient/` - ogen-generated agent client, SSH-tunnelled transport, operation table, job waiting
+- `internal/application/agentclient/gen/` - ogen-generated client code
+- `internal/application/deploy/` - deployment steps that install the agent on a server
+- `internal/agentbin/` - embedded agent binaries for amd64 and arm64 (`embed_gen.go` and `dist/` are generated)
+- `internal/agentbin/gen/` - generator that builds and compresses the agent binaries
 - `internal/infrastructure/command/` - Local command executor
+- `internal/infrastructure/inventory/` - JSON file server inventory
 - `internal/infrastructure/jobstore/` - In-memory job store
+- `internal/infrastructure/sshx/` - SSH connections with host-key pinning, command runner, file upload
+- `internal/infrastructure/sshx/sshxtest/` - In-process SSH server for tests
 - `internal/domain/testutil/` - Generated mocks
+- `tests/e2e/` - End-to-end tests and their Docker Compose environment (behind the `e2e` build tag)
 - `docs/` - Embedded OpenAPI specification (`docs/embed.go`)
 - `docs/openapi/` - OpenAPI specification
 - `migrations/` - Database migration files
 
 ### Code Generation
 - `go generate ./internal/application/api/...` - Regenerate the ogen server from `docs/openapi/openapi.yml`
+- `go generate ./internal/application/agentclient/...` - Regenerate the ogen client from the same document
+- `make build-habapm` - Build the agent binaries for linux/amd64 and linux/arm64 and embed them into `habapm` (sets `HABAPM_BUILD_AGENT`)
 - `go tool mockery` - Regenerate mocks configured in `.mockery.yml`
+
+`make generate` never rebuilds the agent binaries: the agentbin generator exits at once unless `HABAPM_BUILD_AGENT` is set, and only `make build-habapm` sets it. On a fresh checkout the embedded binaries are absent and every package still builds; `habapm` then reports that nothing is embedded when asked to deploy.
 
 ## Development Workflow
 1. Run `go mod tidy` after adding dependencies
