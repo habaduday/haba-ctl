@@ -11,9 +11,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/command"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/jobstore"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/command"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/jobstore"
 )
 
 // failingStore wraps an in-memory store and injects failures on selected
@@ -70,6 +70,8 @@ func (s *failingStore) Get(ctx context.Context, id string) (domain.Job, error) {
 }
 
 func TestJobRunner_Shutdown_WhenOperationActive_ThenCancelsAndWaitsForFinalState(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	started := make(chan struct{})
 	stopped := make(chan struct{})
@@ -93,11 +95,7 @@ func TestJobRunner_Shutdown_WhenOperationActive_ThenCancelsAndWaitsForFinalState
 
 	// Then
 	require.NoError(t, err)
-	select {
-	case <-stopped:
-	default:
-		t.Fatal("operation did not receive cancellation")
-	}
+	assertClosed(t, stopped, "operation did not receive cancellation")
 
 	got, err := runner.Get(context.Background(), job.ID)
 	require.NoError(t, err)
@@ -106,6 +104,8 @@ func TestJobRunner_Shutdown_WhenOperationActive_ThenCancelsAndWaitsForFinalState
 }
 
 func TestJobRunner_Shutdown_WhenStartAfterShutdown_ThenRejectsWithoutCreatingJob(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	op := domain.Operation{
 		Name: "quick",
@@ -127,6 +127,8 @@ func TestJobRunner_Shutdown_WhenStartAfterShutdown_ThenRejectsWithoutCreatingJob
 }
 
 func TestJobRunner_Shutdown_WhenQueuedJobExists_ThenQueuedJobDoesNotStart(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	started := make(chan struct{})
 	var queuedRan atomic.Bool
@@ -173,6 +175,8 @@ func TestJobRunner_Shutdown_WhenQueuedJobExists_ThenQueuedJobDoesNotStart(t *tes
 }
 
 func TestJobRunner_Shutdown_WhenContextExpires_ThenReturnsError(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -203,6 +207,8 @@ func TestJobRunner_Shutdown_WhenContextExpires_ThenReturnsError(t *testing.T) {
 }
 
 func TestJobRunner_StartAndShutdown_WhenConcurrent_ThenNoDeadlock(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	op := domain.Operation{
 		Name: "quick",
@@ -233,6 +239,8 @@ func TestJobRunner_StartAndShutdown_WhenConcurrent_ThenNoDeadlock(t *testing.T) 
 }
 
 func TestJobRunner_Execute_WhenFinalUpdateFailsTransiently_ThenRetriesAndSucceeds(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	op := domain.Operation{
 		Name: "quick",
@@ -249,17 +257,12 @@ func TestJobRunner_Execute_WhenFinalUpdateFailsTransiently_ThenRetriesAndSucceed
 		},
 	}
 
-	var reported []error
-	var reportedMu sync.Mutex
+	reported, onError := newErrorSink(4)
 	runner, err := domain.NewJobRunner(store, domain.NewOperationCatalog(op), domain.RunnerConfig{
 		JobRetention: time.Hour,
 		JobMax:       10,
 		OutputLimit:  1024,
-		OnError: func(err error) {
-			reportedMu.Lock()
-			reported = append(reported, err)
-			reportedMu.Unlock()
-		},
+		OnError:      onError,
 	})
 	require.NoError(t, err)
 
@@ -270,83 +273,144 @@ func TestJobRunner_Execute_WhenFinalUpdateFailsTransiently_ThenRetriesAndSucceed
 
 	// Then
 	assert.Equal(t, domain.JobStatusSucceeded, got.Status)
-	reportedMu.Lock()
 	assert.Empty(t, reported)
-	reportedMu.Unlock()
 }
 
-func TestJobRunner_Execute_WhenFinalUpdateAlwaysFails_ThenReportsErrorAndReleasesLocks(t *testing.T) {
-	// Given
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var secondRan atomic.Bool
+func TestJobRunner_Execute_ReportsFinalUpdateFailure(t *testing.T) {
+	t.Parallel()
 
-	first := domain.Operation{
-		Name:  "first",
-		Locks: []string{"apt"},
-		Run: func(context.Context) (domain.Execution, error) {
-			close(started)
-			<-release
-			return completedExecution("", 0), nil
-		},
-	}
-	second := domain.Operation{
-		Name:  "second",
-		Locks: []string{"apt"},
-		Run: func(context.Context) (domain.Execution, error) {
-			secondRan.Store(true)
-			return completedExecution("", 0), nil
-		},
-	}
-	store := &failingStore{
-		Memory:         jobstore.NewMemory(),
-		updateFailures: 1 << 30,
-		updateErr:      errors.New("persistent store failure"),
-		failUpdate: func(job domain.Job) bool {
-			return job.Status.IsFinished()
-		},
-	}
+	t.Run("when_the_job_completes_then_the_error_is_reported_and_the_lock_is_released", func(t *testing.T) {
+		t.Parallel()
 
-	reported := make(chan error, 4)
-	runner, err := domain.NewJobRunner(store, domain.NewOperationCatalog(first, second), domain.RunnerConfig{
-		JobRetention: time.Hour,
-		JobMax:       10,
-		OutputLimit:  1024,
-		OnError: func(err error) {
-			select {
-			case reported <- err:
-			default:
-			}
-		},
-	})
-	require.NoError(t, err)
+		// Given
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var secondRan atomic.Bool
 
-	firstJob, err := runner.Start(context.Background(), "first")
-	require.NoError(t, err)
-	<-started
+		first := domain.Operation{
+			Name:  "first",
+			Locks: []string{"apt"},
+			Run: func(context.Context) (domain.Execution, error) {
+				close(started)
+				<-release
+				return completedExecution("", 0), nil
+			},
+		}
+		second := domain.Operation{
+			Name:  "second",
+			Locks: []string{"apt"},
+			Run: func(context.Context) (domain.Execution, error) {
+				secondRan.Store(true)
+				return completedExecution("", 0), nil
+			},
+		}
+		store := &failingStore{
+			Memory:         jobstore.NewMemory(),
+			updateFailures: 1 << 30,
+			updateErr:      errors.New("persistent store failure"),
+			failUpdate: func(job domain.Job) bool {
+				return job.Status.IsFinished()
+			},
+		}
 
-	_, err = runner.Start(context.Background(), "second")
-	require.NoError(t, err)
+		reported, onError := newErrorSink(4)
+		runner, err := domain.NewJobRunner(store, domain.NewOperationCatalog(first, second), domain.RunnerConfig{
+			JobRetention: time.Hour,
+			JobMax:       10,
+			OutputLimit:  1024,
+			OnError:      onError,
+		})
+		require.NoError(t, err)
 
-	// When
-	close(release)
+		firstJob, err := runner.Start(context.Background(), "first")
+		require.NoError(t, err)
+		<-started
 
-	// Then: the first job's finalization fails, the error is reported, and
-	// the lock is released so the second job can run.
-	select {
-	case err := <-reported:
+		_, err = runner.Start(context.Background(), "second")
+		require.NoError(t, err)
+
+		// When
+		close(release)
+
+		// Then: the first job's finalization fails, the error is reported, and
+		// the lock is released so the second job can run.
+		err = awaitReportedError(t, reported)
 		assert.Error(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("finalization failure was not reported")
-	}
 
-	require.Eventually(t, secondRan.Load, 2*time.Second, 10*time.Millisecond)
+		require.Eventually(t, secondRan.Load, 2*time.Second, 10*time.Millisecond)
 
-	_, err = runner.Get(context.Background(), firstJob.ID)
-	require.ErrorIs(t, err, domain.ErrJobNotFound)
+		_, err = runner.Get(context.Background(), firstJob.ID)
+		require.ErrorIs(t, err, domain.ErrJobNotFound)
+	})
+
+	t.Run("when_the_job_is_canceled_then_the_error_is_reported_and_the_lock_is_released", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		started := make(chan struct{})
+		var secondRan atomic.Bool
+
+		first := domain.Operation{
+			Name:  "first",
+			Locks: []string{"apt"},
+			Run: func(ctx context.Context) (domain.Execution, error) {
+				close(started)
+				<-ctx.Done()
+				return blockingExecution(ctx, ""), nil
+			},
+		}
+		second := domain.Operation{
+			Name:  "second",
+			Locks: []string{"apt"},
+			Run: func(context.Context) (domain.Execution, error) {
+				secondRan.Store(true)
+				return completedExecution("", 0), nil
+			},
+		}
+		store := &failingStore{
+			Memory:         jobstore.NewMemory(),
+			updateFailures: 1 << 30,
+			updateErr:      errors.New("persistent store failure"),
+			failUpdate: func(job domain.Job) bool {
+				return job.Status.IsFinished()
+			},
+		}
+
+		reported, onError := newErrorSink(4)
+		runner, err := domain.NewJobRunner(store, domain.NewOperationCatalog(first, second), domain.RunnerConfig{
+			JobRetention: time.Hour,
+			JobMax:       10,
+			OutputLimit:  1024,
+			OnError:      onError,
+		})
+		require.NoError(t, err)
+
+		firstJob, err := runner.Start(context.Background(), "first")
+		require.NoError(t, err)
+		<-started
+
+		_, err = runner.Start(context.Background(), "second")
+		require.NoError(t, err)
+
+		// When
+		_, err = runner.Cancel(context.Background(), firstJob.ID)
+		require.NoError(t, err)
+
+		// Then: finalization fails, the error is reported, and the lock is
+		// released so the second job can run.
+		err = awaitReportedError(t, reported)
+		assert.Error(t, err)
+
+		require.Eventually(t, secondRan.Load, 2*time.Second, 10*time.Millisecond)
+
+		_, err = runner.Get(context.Background(), firstJob.ID)
+		require.ErrorIs(t, err, domain.ErrJobNotFound)
+	})
 }
 
 func TestJobRunner_Execute_WhenOutputStoreFails_ThenClosesExecutionAndReportsOriginalError(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	storeErr := errors.New("output store failed")
 	execution := completedExecution("output", 0)
@@ -366,19 +430,13 @@ func TestJobRunner_Execute_WhenOutputStoreFails_ThenClosesExecutionAndReportsOri
 
 	// Then
 	assert.Contains(t, got.Error, storeErr.Error())
-	select {
-	case <-execution.closed:
-	default:
-		t.Fatal("execution was not closed after output store failure")
-	}
-	select {
-	case <-execution.done:
-	default:
-		t.Fatal("execution was not reaped after output store failure")
-	}
+	assertClosed(t, execution.closed, "execution was not closed after output store failure")
+	assertClosed(t, execution.done, "execution was not reaped after output store failure")
 }
 
 func TestJobRunner_ReadOutput_WhenRunningJobExceedsLimit_ThenTruncatedReportedImmediately(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	executor := command.New(command.Options{Timeout: 30 * time.Second})
 	op := domain.Operation{
@@ -428,6 +486,8 @@ func TestJobRunner_ReadOutput_WhenRunningJobExceedsLimit_ThenTruncatedReportedIm
 }
 
 func TestJobRunner_Cancel_WhenQueuedTwice_ThenSecondReturnsJobFinished(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	release := make(chan struct{})
 	started := make(chan struct{})
@@ -469,6 +529,8 @@ func TestJobRunner_Cancel_WhenQueuedTwice_ThenSecondReturnsJobFinished(t *testin
 }
 
 func TestJobRunner_Start_WhenSchedulerListFails_ThenReportsError(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	op := domain.Operation{
 		Name: "quick",
@@ -481,17 +543,12 @@ func TestJobRunner_Start_WhenSchedulerListFails_ThenReportsError(t *testing.T) {
 		listErr: errors.New("list failed"),
 	}
 
-	reported := make(chan error, 1)
+	reported, onError := newErrorSink(1)
 	runner, err := domain.NewJobRunner(store, domain.NewOperationCatalog(op), domain.RunnerConfig{
 		JobRetention: time.Hour,
 		JobMax:       10,
 		OutputLimit:  1024,
-		OnError: func(err error) {
-			select {
-			case reported <- err:
-			default:
-			}
-		},
+		OnError:      onError,
 	})
 	require.NoError(t, err)
 
@@ -500,87 +557,14 @@ func TestJobRunner_Start_WhenSchedulerListFails_ThenReportsError(t *testing.T) {
 
 	// Then
 	require.NoError(t, err)
-	select {
-	case err := <-reported:
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "list failed")
-	case <-time.After(2 * time.Second):
-		t.Fatal("scheduling error was not reported")
-	}
-}
-
-func TestJobRunner_Execute_WhenCanceledAndFinalUpdateFails_ThenReportsErrorAndReleasesLocks(t *testing.T) {
-	// Given
-	started := make(chan struct{})
-	var secondRan atomic.Bool
-
-	first := domain.Operation{
-		Name:  "first",
-		Locks: []string{"apt"},
-		Run: func(ctx context.Context) (domain.Execution, error) {
-			close(started)
-			<-ctx.Done()
-			return blockingExecution(ctx, ""), nil
-		},
-	}
-	second := domain.Operation{
-		Name:  "second",
-		Locks: []string{"apt"},
-		Run: func(context.Context) (domain.Execution, error) {
-			secondRan.Store(true)
-			return completedExecution("", 0), nil
-		},
-	}
-	store := &failingStore{
-		Memory:         jobstore.NewMemory(),
-		updateFailures: 1 << 30,
-		updateErr:      errors.New("persistent store failure"),
-		failUpdate: func(job domain.Job) bool {
-			return job.Status.IsFinished()
-		},
-	}
-
-	reported := make(chan error, 4)
-	runner, err := domain.NewJobRunner(store, domain.NewOperationCatalog(first, second), domain.RunnerConfig{
-		JobRetention: time.Hour,
-		JobMax:       10,
-		OutputLimit:  1024,
-		OnError: func(err error) {
-			select {
-			case reported <- err:
-			default:
-			}
-		},
-	})
-	require.NoError(t, err)
-
-	firstJob, err := runner.Start(context.Background(), "first")
-	require.NoError(t, err)
-	<-started
-
-	_, err = runner.Start(context.Background(), "second")
-	require.NoError(t, err)
-
-	// When
-	_, err = runner.Cancel(context.Background(), firstJob.ID)
-	require.NoError(t, err)
-
-	// Then: finalization fails, the error is reported, and the lock is
-	// released so the second job can run.
-	select {
-	case err := <-reported:
-		assert.Error(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("finalization failure was not reported")
-	}
-
-	require.Eventually(t, secondRan.Load, 2*time.Second, 10*time.Millisecond)
-
-	_, err = runner.Get(context.Background(), firstJob.ID)
-	require.ErrorIs(t, err, domain.ErrJobNotFound)
+	err = awaitReportedError(t, reported)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "list failed")
 }
 
 func TestJobRunner_Start_WhenCommandKilledBySignal_ThenJobFailed(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	executor := command.New(command.Options{Timeout: 30 * time.Second})
 	op := domain.Operation{
