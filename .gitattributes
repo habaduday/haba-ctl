@@ -1,3 +1,4 @@
 # Generated code: collapse in GitHub PR diffs and exclude from language stats
 internal/application/api/gen/** linguist-generated=true
+internal/application/agentclient/gen/** linguist-generated=true
 internal/domain/testutil/mock_*.go linguist-generated=true

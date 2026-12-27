@@ -34,6 +34,10 @@ Defines how habapm connects to servers over SSH, makes sure it is talking to the
 - **WHEN** `habapm` connects to a server for the first time
 - **THEN** it shows the key's fingerprint and asks the user to confirm it before continuing
 
+#### Scenario: The server does not accept the key before the fingerprint is asked
+- **WHEN** the server rejects the private key, or the fetching handshake fails otherwise
+- **THEN** `habapm` reports that failure, asks no fingerprint question and pins nothing
+
 #### Scenario: User rejects the fingerprint
 - **WHEN** the user does not confirm the shown fingerprint
 - **THEN** `habapm` stops, pins nothing and runs no command on the server
@@ -74,9 +78,13 @@ Defines how habapm connects to servers over SSH, makes sure it is talking to the
 - **WHEN** the SSH connection to the server cannot be established
 - **THEN** `habapm` reports an error naming the server and runs no command
 
+#### Scenario: Handshake never completes
+- **WHEN** the server accepts the TCP connection but never completes the SSH handshake
+- **THEN** `habapm` stops waiting after a bounded time, ending earlier when the command's own deadline is reached
+
 ### Requirement: Commands run with root privileges when needed
 
-`habapm` SHALL run commands on the server as root. When the configured SSH user is not root, `habapm` SHALL raise privileges with `sudo` without prompting for a password, and SHALL report a clear error when that is not allowed.
+`habapm` SHALL run commands on the server as root. When the configured SSH user is not root, `habapm` SHALL raise privileges with `sudo` without prompting for a password, SHALL force a `C` locale on those commands so that `sudo` answers in English, and SHALL report a clear error when that is not allowed.
 
 #### Scenario: Connected as root
 - **WHEN** the SSH user is root
@@ -88,15 +96,23 @@ Defines how habapm connects to servers over SSH, makes sure it is talking to the
 
 #### Scenario: sudo needs a password
 - **WHEN** the SSH user is not root and `sudo` asks for a password
-- **THEN** `habapm` reports that the user needs root or passwordless `sudo` access and runs no further command
+- **THEN** `habapm` reports that the user needs root or passwordless `sudo` access and runs no further command, whatever the language of the server
 
 ### Requirement: Files can be uploaded
 
-`habapm` SHALL upload a file to the server with a given destination path, owner, group and permission bits. The upload SHALL not leave a partially written file at the destination if it fails.
+`habapm` SHALL upload a file to the server with a given destination path, owner, group and permission bits. The upload SHALL be raised with root privileges like every command, and SHALL not leave a partially written file at the destination if it fails.
 
 #### Scenario: Upload a file
 - **WHEN** a file is uploaded to a destination path
 - **THEN** the file exists on the server with the uploaded content, the requested owner and the requested permission bits
+
+#### Scenario: The remote command stops reading
+- **WHEN** the remote command of an upload exits early and stops reading the content
+- **THEN** `habapm` reports the exit of the command as the upload's error, not a failure to read the content
+
+#### Scenario: The content cannot be read
+- **WHEN** the source of an upload cannot be read
+- **THEN** `habapm` reports that failure as the upload's error
 
 #### Scenario: Upload fails
 - **WHEN** an upload fails part-way

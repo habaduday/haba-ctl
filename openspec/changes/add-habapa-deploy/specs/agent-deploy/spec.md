@@ -8,15 +8,23 @@ Defines how habapm installs and upgrades the agent on a server, and how it makes
 
 ### Requirement: Deploy installs the agent on a server
 
-The command `habapm agent deploy` SHALL install the agent on a server over SSH. When given a name that is not in the server list, it SHALL add the server to the list first, using the connection settings given on the command line.
+The command `habapm agent deploy` SHALL install the agent on a server over SSH. When given a name that is not in the server list, it SHALL use the connection settings given on the command line and add the server to the list once its host key has been confirmed. When given connection settings for a name that is already in the list, it SHALL report an error naming the stored settings and open no connection.
 
 #### Scenario: Deploy to a new server
 - **WHEN** `habapm agent deploy` is run with a name, address, user and key path that are not in the server list
-- **THEN** the server is added to the list and the agent is installed on it
+- **THEN** the agent is installed on the server and, once its host key is confirmed, the server is added to the list
 
 #### Scenario: Deploy to a known server
 - **WHEN** `habapm agent deploy` is run with the name of a server already in the list
 - **THEN** the stored connection settings are used and the agent is installed or upgraded on that server
+
+#### Scenario: First attempt fails before the host key is confirmed
+- **WHEN** `habapm agent deploy` is run for a server that is not in the list and the deployment fails or is interrupted before the host key is confirmed
+- **THEN** nothing is added to the server list
+
+#### Scenario: Connection settings given for a known server
+- **WHEN** `habapm agent deploy` is run with connection settings for the name of a server already in the list
+- **THEN** `habapm` reports that the server is deployed with its stored settings and how to remove it, and opens no connection
 
 ### Requirement: Server is checked before installation
 

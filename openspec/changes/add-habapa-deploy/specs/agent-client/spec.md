@@ -28,7 +28,7 @@ Defines how habapm talks to an agent installed on a server and how it reports th
 
 ### Requirement: Agent is identified as compatible
 
-`habapm` SHALL send its own version with every request to an agent and SHALL check the agent's version in the response. It SHALL report an error when the two versions differ, unless the user allows the mismatch.
+`habapm` SHALL send its own version with every request to an agent and SHALL check the agent's version as the agent reports it on its info endpoint. It SHALL report an error when the two versions differ, unless the user allows the mismatch.
 
 #### Scenario: Same version
 - **WHEN** the agent reports the same version as `habapm`
@@ -44,7 +44,7 @@ Defines how habapm talks to an agent installed on a server and how it reports th
 
 ### Requirement: An operation can be started from the command line
 
-The command `habapm agent exec <operation>` SHALL start the named operation on a server's agent, wait until its job finishes and print the job's output. It SHALL report failure when the job fails or is canceled, and show the exit code when there is one.
+The command `habapm agent exec <operation> [server]` SHALL start the named operation on a server's agent, wait until its job finishes and print the job's output. It SHALL report failure when the job fails or is canceled, and show the exit code when there is one. Without a server name it SHALL use the single configured server; with two or more configured servers and no name, it SHALL report an error naming the configured servers.
 
 #### Scenario: Successful operation
 - **WHEN** `habapm agent exec echo_ok` is run against a server with a working agent
@@ -57,6 +57,14 @@ The command `habapm agent exec <operation>` SHALL start the named operation on a
 #### Scenario: Unknown operation
 - **WHEN** `habapm agent exec` is run with an operation the agent does not have
 - **THEN** `habapm` reports that the agent does not support the operation and exits with a non-zero status
+
+#### Scenario: A named server
+- **WHEN** `habapm agent exec` is run with the name of a configured server
+- **THEN** the operation runs on that server's agent
+
+#### Scenario: No server name with several configured servers
+- **WHEN** `habapm agent exec` is run without a server name while two or more servers are configured
+- **THEN** `habapm` reports that a server name is required and names the configured servers
 
 #### Scenario: Operation is interrupted by the user
 - **WHEN** the user interrupts the command while the job is running
@@ -80,11 +88,15 @@ While waiting for a job, `habapm` SHALL read the job's output as it grows and pr
 
 ### Requirement: Agent status can be shown
 
-The command `habapm agent status` SHALL print the agent's version, the server's hostname, operating system and CPU architecture, and the list of operations the agent supports.
+The command `habapm agent status [server]` SHALL print the agent's version, the server's hostname, operating system and CPU architecture, and the list of operations the agent supports. Without a server name it SHALL use the single configured server; with two or more configured servers and no name, it SHALL report an error naming the configured servers.
 
 #### Scenario: Show status
 - **WHEN** `habapm agent status` is run against a server with a working agent
 - **THEN** the agent version, hostname, operating system, CPU architecture and operation names are printed
+
+#### Scenario: A named server
+- **WHEN** `habapm agent status` is run with the name of a configured server
+- **THEN** the status of that server's agent is printed
 
 ### Requirement: Agent errors are shown clearly
 

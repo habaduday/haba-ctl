@@ -55,8 +55,8 @@ Facts found by reading the libraries, which shape the approach:
 
 ```
 habapm agent deploy <name> [--addr host:port] [--user user] [--key path] [--agent-bin path]
-habapm agent exec <operation> [--allow-version-mismatch]
-habapm agent status [--allow-version-mismatch]
+habapm agent exec <operation> [server] [--allow-version-mismatch]
+habapm agent status [server] [--allow-version-mismatch]
 habapm agent forget-key <name>
 habapm server list
 habapm server remove <name>
@@ -92,10 +92,10 @@ The pinned key is stored as an OpenSSH authorized-key line, in the same format a
 
 On connect:
 
-- If the server has no pinned key, `habapm` fetches the key, shows its SHA256 fingerprint and asks for confirmation. This is skipped when the program is not attached to a terminal, in which case the connection fails with an explanation.
+- If the server has no pinned key, `habapm` fetches the key, shows its SHA256 fingerprint and asks for confirmation. This is skipped when the program is not attached to a terminal, in which case the connection fails with an explanation. The question is asked only after the fetching connection has authenticated: when the server rejects the key or the handshake fails otherwise, the failure is reported as on any connection and nothing is pinned.
 - If the server has a pinned key, `habapm` connects with a callback that compares the presented key with the pinned key and refuses the connection on any difference.
 
-To fetch a key before pinning it, `habapm` makes a first connection with host-key checking turned off. That connection runs no command: it only reads the key. Every connection that runs a command or uploads a file is verified.
+To fetch a key before pinning it, `habapm` makes a first connection with host-key checking turned off. That connection runs no command: it only reads the key. Every connection that runs a command or uploads a file is verified. A new server enters the list when its key is confirmed.
 
 Rationale: the SSH library's own `known_hosts` checker reports a changed key and an unknown key differently, but its unknown-key error does not hand back the key that was presented. Collecting the key in a dedicated read-only step keeps the "verify always" rule for every connection that does work.
 
@@ -112,13 +112,15 @@ Alternative considered: using the user's `known_hosts` file. Rejected because th
 Rules for `Run`:
 
 - Each argument is quoted with `shellescape`-style single-quote escaping before the arguments are joined with spaces, so the remote shell passes them through unchanged.
-- Whether privileges are raised is decided for every command, not once per connection. When the SSH user is `root` the command runs directly. Otherwise it is prefixed with `sudo -n --`, which never prompts for a password. A refusal from `sudo` is reported as "root or passwordless sudo access is required".
+- Whether privileges are raised is decided for every command, not once per connection. When the SSH user is `root` the command runs directly. Otherwise it is prefixed with `env LC_ALL=C sudo -n --`, which never prompts for a password. The locale is forced because servers pass `LANG` and `LC_*` on to the session, and `sudo` answers in the language of the server unless it is forced to `C`, which would hide the refusal markers the client looks for; `env` is used because an assignment in front of a command is not portable to every login shell. A refusal from `sudo` is reported as "root or passwordless sudo access is required".
 - A working directory or an environment variable is passed as a prefix (`cd dir &&`, `env K=V`), never through the session's environment facility, because servers refuse it.
 - The result reports how the command ended. An exit status of 0 is success. A non-zero exit status is a failure that carries the status and the output. A command terminated by a signal has no exit status and is reported as a failure that names the signal, with the output.
 
 Rationale for checking on every command: `sudo -n` fails immediately when a password is needed, so the check costs one short command. Deciding once per connection would need extra state and could be wrong if `sudo` permission changes during a long deployment.
 
-`Upload` takes the content, its expected size, the destination path, the owner and the permission bits. It streams the content from a reader to the standard input of one remote command. That command writes to a temporary file in the destination directory, checks that the file has exactly the expected size, and only then sets owner and mode and renames it over the destination. If the size differs, or anything else fails, it removes the temporary file and exits with an error.
+`Upload` takes the content, its expected size, the destination path, the owner and the permission bits. Like every command, the upload script runs as root: directly or through `sudo`, which passes the standard input through. It streams the content from a reader to the standard input of one remote command. That command writes to a temporary file in the destination directory, checks that the file has exactly the expected size, and only then sets owner and mode and renames it over the destination. If the size differs, or anything else fails, it removes the temporary file and exits with an error. A failure to write the content is not reported separately: it means that the remote command stopped reading, and the exit of the command says why. A content that cannot be read at all is reported with its own error.
+
+The TCP connection and the SSH handshake are bounded by 15 seconds. The configuration's timeout covers the TCP connection only, so the handshake is bounded on the connection itself; the context's deadline wins when it is earlier. Once the connection is established, the connection carries no deadline: requests carry theirs.
 
 The size check is what makes a broken content stream a failed upload instead of a truncated file at the destination. A stream that ends early, for example because a compressed agent binary did not decompress completely, still lets the remote command finish writing. Without the check, that command would go on and install the short file.
 
@@ -190,7 +192,7 @@ Planned for later changes, not this one:
 
 The deployment runs these steps in order and stops at the first failure:
 
-1. Add the server to the list if it is new. Connect and verify the host key.
+1. Resolve the server: a known name uses the stored entry, an unknown name builds a new entry from the connection flags. Connection flags given for a name that is in the list are an error, because the deployment uses the stored settings. A new server enters the list when its host key is confirmed, so a deployment that fails before that leaves the list as it was. Connect and verify the host key.
 2. Check the server: `uname -s` is `Linux` and `/run/systemd/system` exists.
 3. Read the CPU architecture with `uname -m`.
 4. Select the agent binary for that architecture: the embedded one, or the file given with `--agent-bin`.
@@ -231,7 +233,7 @@ The unit deliberately sets no sandboxing. The agent installs packages and change
 
 Rationale: each step produces something the next step depends on, and stopping at the first failure leaves the server in a state that a repeated deployment can continue from.
 
-Interrupting a deployment: when the user presses the interrupt key, the command in progress is cancelled and the deployment stops. It does not move on to the next step. Every step is safe to repeat, and an upload that was interrupted left no file at its destination, so a repeated deployment continues from a consistent state.
+Interrupting a deployment: when the user presses the interrupt key, the command in progress is cancelled and the deployment stops. It does not move on to the next step. The interrupt key is captured once the connection is open; while connecting it keeps its default effect, so a waiting handshake or the fingerprint question ends the command at once and nothing is pinned. Every step is safe to repeat, and an upload that was interrupted left no file at its destination, so a repeated deployment continues from a consistent state.
 
 ### 7. The client transport
 
@@ -258,10 +260,10 @@ Rationale: one code path for every caller. The polling interval starts small and
 ### 9. Package layout
 
 ```
-cmd/habapm/main.go                     entry point: build the command tree, run, print errors
+cmd/habapm/main.go                     entry point: run the command tree, set the exit status
 internal/application/cli/
   root.go                              command tree, version flag
-  agent_deploy.go                      habapm agent deploy
+  agent.go                             session setup shared by the agent commands; habapm agent deploy
   agent_exec.go                        habapm agent exec
   agent_status.go                      habapm agent status
   agent_forget_key.go                  habapm agent forget-key
@@ -275,6 +277,7 @@ internal/application/deploy/
   deploy.go                            deployment steps
   unit.go                              systemd unit text
 internal/domain/
+  command.go                           RunResult: how a command run on a server ended (new)
   server.go                            server entry model (new)
   inventory.go                         Inventory interface (new)
   errors.go                            sentinel errors (existing file, extended)

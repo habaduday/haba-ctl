@@ -247,10 +247,10 @@ Scope of `add-habapa-deploy`:
 - `habapm agent deploy <name>` installs or upgrades the agent on a server over
   SSH. A new server is given with `--addr`, `--user` and `--key`. Running it again
   upgrades in place and keeps the token.
-- `habapm agent exec <operation>` starts an operation, prints its output as it
-  grows and exits with the job's result.
-- `habapm agent status` shows the agent's version, hostname, operating system,
-  CPU architecture and operations.
+- `habapm agent exec <operation> [server]` starts an operation, prints its output
+  as it grows and exits with the job's result.
+- `habapm agent status [server]` shows the agent's version, hostname, operating
+  system, CPU architecture and operations.
 - `habapm agent forget-key <name>`, `habapm server list` and
   `habapm server remove <name>` manage the server list.
 - The agent binaries are embedded in `habapm`. `make build-habapm` builds them

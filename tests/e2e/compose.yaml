@@ -1,0 +1,24 @@
+# One service that stands in for a fresh VPS: systemd as PID 1 and sshd.
+#
+# E2E_SSH_PUBKEY is the public key the tests sign in with. E2E_SSH_PORT is
+# the published port on the loopback interface of the host.
+services:
+  server:
+    build: ./server
+    image: habapm-e2e-server
+    privileged: true
+    cgroup: private
+    environment:
+      E2E_SSH_PUBKEY: ${E2E_SSH_PUBKEY:?set E2E_SSH_PUBKEY}
+    tmpfs:
+      - /run
+      - /run/lock
+    ports:
+      - "127.0.0.1:${E2E_SSH_PORT:-2222}:22"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/22 && head -c 4 <&3 | grep -q SSH"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+      start_period: 10s
+    stop_grace_period: 15s

@@ -3,10 +3,10 @@ GOTESTSUM_VERSION     := v1.13.0
 
 # Packages with hand-written code, used for coverage. Expanded lazily so that
 # targets which do not use it do not shell out to `go list`.
-APP_PACKAGES = $(shell go list ./... | grep -v -E '/internal/application/api/gen|/internal/domain/testutil')
+APP_PACKAGES = $(shell go list ./... | grep -v -E '/internal/application/(api|agentclient)/gen|/internal/domain/testutil')
 
 # The same packages as a comma-separated list, the form -coverpkg expects.
-APP_COVERPKG = $(shell go list ./... | grep -v -E '/internal/application/api/gen|/internal/domain/testutil' | paste -sd, -)
+APP_COVERPKG = $(shell go list ./... | grep -v -E '/internal/application/(api|agentclient)/gen|/internal/domain/testutil' | paste -sd, -)
 
 # ----------
 # Setup
@@ -41,6 +41,15 @@ fmt:
 
 build:
 	go build ./...
+
+# Builds habapm with the agent binaries for both architectures embedded. The
+# binaries are cross-compiled by the agentbin generator, which only builds
+# when HABAPM_BUILD_AGENT is set; the plain generate target stays cheap.
+.PHONY: build-habapm
+
+build-habapm:
+	HABAPM_BUILD_AGENT=1 go generate ./internal/agentbin
+	go build -o bin/habapm ./cmd/habapm
 
 # ----------
 # Run
@@ -80,6 +89,13 @@ test-v:
 
 test-cover:
 	go test -race -coverprofile=coverage.out -coverpkg=$(APP_COVERPKG) ./...
+
+# Runs the end-to-end tests against a fresh server in Docker. Needs Docker;
+# the embedded agent binaries are built first.
+.PHONY: test-e2e
+
+test-e2e: build-habapm
+	go test -tags e2e -count=1 -timeout 15m ./tests/e2e/...
 
 # ----------
 # Check everything

@@ -1,19 +1,13 @@
 package main
 
 import (
-	"fmt"
-	"log"
 	"os"
+
+	"github.com/habaduday/haba-proxy/internal/application/cli"
 )
 
 func main() {
-	if err := run(); err != nil {
-		log.Println("FATAL", err.Error())
+	if err := cli.Execute(cli.NewRootCommand(cli.Options{}), os.Args[1:]); err != nil {
 		os.Exit(1)
 	}
-}
-
-func run() error {
-	fmt.Println("Haba!")
-	return nil
 }
