@@ -1,7 +1,6 @@
 package cli_test
 
 import (
-	"bytes"
 	"context"
 	"path/filepath"
 	"testing"
@@ -10,14 +9,16 @@ import (
 	"github.com/stretchr/testify/require"
 	gossh "golang.org/x/crypto/ssh"
 
-	"github.com/habaduday/haba-proxy/internal/application/cli"
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/inventory"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/sshx"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/sshx/sshxtest"
+	"github.com/habaduday/haba-ctl/internal/application/cli"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/inventory"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/sshx"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/sshx/sshxtest"
 )
 
 func TestAgentForgetKey_WhenPinnedKeyForgotten_ThenEntryCleared(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
 	ctx := context.Background()
@@ -29,10 +30,7 @@ func TestAgentForgetKey_WhenPinnedKeyForgotten_ThenEntryCleared(t *testing.T) {
 		KeyPath:   "/keys/srv-1",
 		PinnedKey: "ssh-ed25519 AAAA pinned",
 	}))
-	var stdout, stderr bytes.Buffer
-	root := cli.NewRootCommand(cli.Options{NewInventory: func() (domain.Inventory, error) { return inv, nil }})
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+	root, _, _ := newTestRoot(t, inventoryRoot(inv))
 
 	// When
 	err := cli.Execute(root, []string{"agent", "forget-key", "srv-1"})
@@ -45,6 +43,8 @@ func TestAgentForgetKey_WhenPinnedKeyForgotten_ThenEntryCleared(t *testing.T) {
 }
 
 func TestAgentForgetKey_WhenNextConnection_ThenFingerprintAskedAgain(t *testing.T) {
+	t.Parallel()
+
 	// Given a server whose key is pinned and then forgotten
 	s := sshxtest.New(t, nil)
 	entry := domain.Server{
@@ -57,10 +57,7 @@ func TestAgentForgetKey_WhenNextConnection_ThenFingerprintAskedAgain(t *testing.
 	}
 	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
 	require.NoError(t, inv.Add(context.Background(), entry))
-	var stdout, stderr bytes.Buffer
-	root := cli.NewRootCommand(cli.Options{NewInventory: func() (domain.Inventory, error) { return inv, nil }})
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+	root, _, _ := newTestRoot(t, inventoryRoot(inv))
 
 	require.NoError(t, cli.Execute(root, []string{"agent", "forget-key", "srv-1"}))
 	stored, getErr := inv.Get(context.Background(), "srv-1")

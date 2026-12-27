@@ -7,9 +7,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/inventory"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/sshx"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/inventory"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/sshx"
 )
 
 // Options carries the dependencies of the command tree.

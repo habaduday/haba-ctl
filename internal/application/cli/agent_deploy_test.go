@@ -1,7 +1,6 @@
 package cli_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -14,12 +13,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/application/agentclient"
-	"github.com/habaduday/haba-proxy/internal/application/agentclient/gen"
-	"github.com/habaduday/haba-proxy/internal/application/cli"
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/inventory"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/sshx"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient/gen"
+	"github.com/habaduday/haba-ctl/internal/application/cli"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/inventory"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/sshx"
 )
 
 // deployRunner implements deploy.Runner, records what a deployment did and
@@ -150,207 +149,209 @@ func customAgentBin(t *testing.T) string {
 	return path
 }
 
-func TestAgentDeploy_WhenNewServer_ThenAddedToInventoryAndDeployed(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
-	runner := &deployRunner{responses: supportedResponses()}
-	agent := &deployAgent{}
-	opts := deploySessionOpts(inv, runner, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+func TestAgentDeploy_DeploysToANewServer(t *testing.T) {
+	t.Parallel()
 
-	// When
-	err := cli.Execute(root, []string{
-		"agent", "deploy", "srv-1",
-		"--addr", "192.0.2.10:2222",
-		"--user", "root",
-		"--key", "/keys/srv-1",
-		"--agent-bin", customAgentBin(t),
+	t.Run("when_the_connection_settings_are_complete_then_the_server_is_added_pinned_and_given_a_token", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+		runner := &deployRunner{responses: supportedResponses()}
+		agent := &deployAgent{}
+		opts := deploySessionOpts(inv, runner, agent)
+		root, stdout, _ := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{
+			"agent", "deploy", "srv-1",
+			"--addr", "192.0.2.10:2222",
+			"--user", "root",
+			"--key", "/keys/srv-1",
+			"--agent-bin", customAgentBin(t),
+		})
+
+		// Then
+		require.NoError(t, err)
+
+		stored, getErr := inv.Get(context.Background(), "srv-1")
+		require.NoError(t, getErr)
+		assert.Equal(t, "192.0.2.10", stored.Address)
+		assert.Equal(t, 2222, stored.Port)
+		assert.Equal(t, "root", stored.User)
+		assert.Equal(t, "/keys/srv-1", stored.KeyPath)
+		assert.Equal(t, "ssh-ed25519 AAAA pinned", stored.PinnedKey, "the confirmed key is pinned")
+		require.NotEmpty(t, stored.Token, "the generated token is stored")
+		assert.Equal(t, stored.Token, agent.token, "the agent received the stored token")
+
+		assert.Contains(t, stdout.String(), "OK")
+		assert.Contains(t, runner.runNames(), "uname -s")
 	})
 
-	// Then
-	require.NoError(t, err)
+	t.Run("when_a_step_fails_then_the_error_names_the_server_and_the_deploy_stops", func(t *testing.T) {
+		t.Parallel()
 
-	stored, getErr := inv.Get(context.Background(), "srv-1")
-	require.NoError(t, getErr)
-	assert.Equal(t, "192.0.2.10", stored.Address)
-	assert.Equal(t, 2222, stored.Port)
-	assert.Equal(t, "root", stored.User)
-	assert.Equal(t, "/keys/srv-1", stored.KeyPath)
-	assert.Equal(t, "ssh-ed25519 AAAA pinned", stored.PinnedKey, "the confirmed key is pinned")
-	require.NotEmpty(t, stored.Token, "the generated token is stored")
-	assert.Equal(t, stored.Token, agent.token, "the agent received the stored token")
+		// Given
+		inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+		runner := &deployRunner{responses: supportedResponses(), failOn: "systemctl daemon-reload"}
+		agent := &deployAgent{}
+		opts := deploySessionOpts(inv, runner, agent)
+		root, _, _ := newTestRoot(t, opts)
 
-	assert.Contains(t, stdout.String(), "OK")
-	assert.Contains(t, runner.runNames(), "uname -s")
-}
+		// When
+		err := cli.Execute(root, []string{
+			"agent", "deploy", "srv-1",
+			"--addr", "192.0.2.10",
+			"--user", "root",
+			"--key", "/keys/srv-1",
+			"--agent-bin", customAgentBin(t),
+		})
 
-func TestAgentDeploy_WhenKnownServer_ThenStoredSettingsUsedAndTokenKept(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
-	ctx := context.Background()
-	require.NoError(t, inv.Add(ctx, domain.Server{
-		Name:      "srv-1",
-		Address:   "192.0.2.10",
-		Port:      22,
-		User:      "root",
-		KeyPath:   "/keys/srv-1",
-		PinnedKey: "ssh-ed25519 AAAA stored",
-		Token:     "stored-token",
-	}))
-	runner := &deployRunner{responses: supportedResponses()}
-	agent := &deployAgent{}
-	var opened domain.Server
-	opts := cli.Options{
-		NewInventory: func() (domain.Inventory, error) { return inv, nil },
-		NewSession: func(_ context.Context, server domain.Server, _ func(pinnedKey string) error, _ sshx.FingerprintPrompt) (*cli.Session, error) {
-			opened = server
-
-			return &cli.Session{
-				Runner: runner,
-				NewAgent: func(token string) (agentclient.Agent, error) {
-					agent.token = token
-
-					return agent, nil
-				},
-				Close: func() error { return nil },
-			}, nil
-		},
-	}
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-
-	// When
-	err := cli.Execute(root, []string{"agent", "deploy", "srv-1", "--agent-bin", customAgentBin(t)})
-
-	// Then
-	require.NoError(t, err)
-	assert.Equal(t, "192.0.2.10", opened.Address)
-	assert.Equal(t, "root", opened.User)
-	assert.Equal(t, "stored-token", agent.token, "the stored token is kept")
-
-	stored, getErr := inv.Get(ctx, "srv-1")
-	require.NoError(t, getErr)
-	assert.Equal(t, "stored-token", stored.Token)
-	assert.Equal(t, "ssh-ed25519 AAAA stored", stored.PinnedKey)
-}
-
-func TestAgentDeploy_WhenStepFails_ThenErrorCarriesServerNameAndDeployStops(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
-	runner := &deployRunner{responses: supportedResponses(), failOn: "systemctl daemon-reload"}
-	agent := &deployAgent{}
-	opts := deploySessionOpts(inv, runner, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-
-	// When
-	err := cli.Execute(root, []string{
-		"agent", "deploy", "srv-1",
-		"--addr", "192.0.2.10",
-		"--user", "root",
-		"--key", "/keys/srv-1",
-		"--agent-bin", customAgentBin(t),
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "srv-1")
+		assert.NotContains(t, runner.runNames(), "systemctl restart habapa")
 	})
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "srv-1")
-	assert.NotContains(t, runner.runNames(), []string{"systemctl", "restart", "habapa"})
-}
+	t.Run("when_the_connection_settings_are_missing_then_the_error_names_the_missing_flag", func(t *testing.T) {
+		t.Parallel()
 
-func TestAgentDeploy_WhenNewServerWithoutSettings_ThenError(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
-	opts := deploySessionOpts(inv, &deployRunner{}, &deployAgent{})
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+		// Given
+		inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+		opts := deploySessionOpts(inv, &deployRunner{}, &deployAgent{})
+		root, _, _ := newTestRoot(t, opts)
 
-	// When
-	err := cli.Execute(root, []string{"agent", "deploy", "srv-1"})
+		// When
+		err := cli.Execute(root, []string{"agent", "deploy", "srv-1"})
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "--addr")
-	servers, listErr := inv.List(context.Background())
-	require.NoError(t, listErr)
-	assert.Empty(t, servers, "no server must be added without connection settings")
-}
-
-func TestAgentDeploy_WhenKnownServerAndConnectionFlagsGiven_ThenErrorWithoutConnection(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
-	ctx := context.Background()
-	stored := domain.Server{
-		Name:    "srv-1",
-		Address: "192.0.2.10",
-		Port:    22,
-		User:    "root",
-		KeyPath: "/keys/srv-1",
-	}
-	require.NoError(t, inv.Add(ctx, stored))
-	opened := false
-	opts := cli.Options{
-		NewInventory: func() (domain.Inventory, error) { return inv, nil },
-		NewSession: func(context.Context, domain.Server, func(pinnedKey string) error, sshx.FingerprintPrompt) (*cli.Session, error) {
-			opened = true
-
-			return &cli.Session{Close: func() error { return nil }}, nil
-		},
-	}
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-
-	// When
-	err := cli.Execute(root, []string{"agent", "deploy", "srv-1", "--addr", "10.0.0.9"})
-
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "root@192.0.2.10:22", "the error must name the stored settings")
-	assert.ErrorContains(t, err, "habapm server remove srv-1")
-	assert.False(t, opened, "no session must be opened for a server with connection flags")
-	got, getErr := inv.Get(ctx, "srv-1")
-	require.NoError(t, getErr)
-	assert.Equal(t, stored, got, "the entry must be unchanged")
-}
-
-func TestAgentDeploy_WhenConnectionToFailsOnNewServer_ThenServerNotAdded(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
-	opts := cli.Options{
-		NewInventory: func() (domain.Inventory, error) { return inv, nil },
-		NewSession: func(context.Context, domain.Server, func(pinnedKey string) error, sshx.FingerprintPrompt) (*cli.Session, error) {
-			return nil, errors.New("the connection was refused")
-		},
-	}
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-
-	// When
-	err := cli.Execute(root, []string{
-		"agent", "deploy", "srv-1",
-		"--addr", "192.0.2.10",
-		"--user", "root",
-		"--key", "/keys/srv-1",
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "--addr")
+		servers, listErr := inv.List(context.Background())
+		require.NoError(t, listErr)
+		assert.Empty(t, servers, "no server must be added without connection settings")
 	})
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "srv-1")
-	assert.ErrorContains(t, err, "the connection was refused")
-	servers, listErr := inv.List(context.Background())
-	require.NoError(t, listErr)
-	assert.Empty(t, servers, "a server whose connection failed must not enter the list")
+	t.Run("when_the_connection_fails_then_the_server_is_not_added", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+		opts := cli.Options{
+			NewInventory: func() (domain.Inventory, error) { return inv, nil },
+			NewSession: func(context.Context, domain.Server, func(pinnedKey string) error, sshx.FingerprintPrompt) (*cli.Session, error) {
+				return nil, errors.New("the connection was refused")
+			},
+		}
+		root, _, _ := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{
+			"agent", "deploy", "srv-1",
+			"--addr", "192.0.2.10",
+			"--user", "root",
+			"--key", "/keys/srv-1",
+		})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "srv-1")
+		assert.ErrorContains(t, err, "the connection was refused")
+		servers, listErr := inv.List(context.Background())
+		require.NoError(t, listErr)
+		assert.Empty(t, servers, "a server whose connection failed must not enter the list")
+	})
+}
+
+func TestAgentDeploy_UsesTheStoredSettingsOfAKnownServer(t *testing.T) {
+	t.Parallel()
+
+	t.Run("when_no_connection_flags_are_given_then_the_stored_settings_and_token_are_used", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+		ctx := context.Background()
+		require.NoError(t, inv.Add(ctx, domain.Server{
+			Name:      "srv-1",
+			Address:   "192.0.2.10",
+			Port:      22,
+			User:      "root",
+			KeyPath:   "/keys/srv-1",
+			PinnedKey: "ssh-ed25519 AAAA stored",
+			Token:     "stored-token",
+		}))
+		runner := &deployRunner{responses: supportedResponses()}
+		agent := &deployAgent{}
+		var opened domain.Server
+		opts := cli.Options{
+			NewInventory: func() (domain.Inventory, error) { return inv, nil },
+			NewSession: func(_ context.Context, server domain.Server, _ func(pinnedKey string) error, _ sshx.FingerprintPrompt) (*cli.Session, error) {
+				opened = server
+
+				return &cli.Session{
+					Runner: runner,
+					NewAgent: func(token string) (agentclient.Agent, error) {
+						agent.token = token
+
+						return agent, nil
+					},
+					Close: func() error { return nil },
+				}, nil
+			},
+		}
+		root, _, _ := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{"agent", "deploy", "srv-1", "--agent-bin", customAgentBin(t)})
+
+		// Then
+		require.NoError(t, err)
+		assert.Equal(t, "192.0.2.10", opened.Address)
+		assert.Equal(t, "root", opened.User)
+		assert.Equal(t, "stored-token", agent.token, "the stored token is kept")
+
+		stored, getErr := inv.Get(ctx, "srv-1")
+		require.NoError(t, getErr)
+		assert.Equal(t, "stored-token", stored.Token)
+		assert.Equal(t, "ssh-ed25519 AAAA stored", stored.PinnedKey)
+	})
+
+	t.Run("when_connection_flags_are_given_then_the_error_names_the_stored_settings_without_connecting", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		inv := inventory.New(filepath.Join(t.TempDir(), "config.json"))
+		ctx := context.Background()
+		stored := domain.Server{
+			Name:    "srv-1",
+			Address: "192.0.2.10",
+			Port:    22,
+			User:    "root",
+			KeyPath: "/keys/srv-1",
+		}
+		require.NoError(t, inv.Add(ctx, stored))
+		opened := false
+		opts := cli.Options{
+			NewInventory: func() (domain.Inventory, error) { return inv, nil },
+			NewSession: func(context.Context, domain.Server, func(pinnedKey string) error, sshx.FingerprintPrompt) (*cli.Session, error) {
+				opened = true
+
+				return &cli.Session{Close: func() error { return nil }}, nil
+			},
+		}
+		root, _, _ := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{"agent", "deploy", "srv-1", "--addr", "10.0.0.9"})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "root@192.0.2.10:22", "the error must name the stored settings")
+		assert.ErrorContains(t, err, "habapm server remove srv-1")
+		assert.False(t, opened, "no session must be opened for a server with connection flags")
+		got, getErr := inv.Get(ctx, "srv-1")
+		require.NoError(t, getErr)
+		assert.Equal(t, stored, got, "the entry must be unchanged")
+	})
 }

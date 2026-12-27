@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
 // ResolveServer returns the server a command works with. An explicit name is

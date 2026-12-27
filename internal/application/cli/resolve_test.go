@@ -8,10 +8,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/inventory"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/inventory"
 
-	"github.com/habaduday/haba-proxy/internal/application/cli"
+	"github.com/habaduday/haba-ctl/internal/application/cli"
 )
 
 // testInventory returns a file inventory in a temporary directory and a
@@ -27,69 +27,90 @@ func testInventory(t *testing.T, servers ...domain.Server) domain.Inventory {
 	return inv
 }
 
-func TestResolveServer_WhenNameGiven_ThenThatServerIsReturned(t *testing.T) {
-	// Given
-	want := domain.Server{Name: "proxy-1", Address: "192.0.2.10", Port: 22, User: "root", KeyPath: "/keys/one"}
-	inv := testInventory(t, want, domain.Server{Name: "proxy-2"})
-
-	// When
-	got, err := cli.ResolveServer(context.Background(), inv, "proxy-1")
-
-	// Then
-	require.NoError(t, err)
-	assert.Equal(t, want, got)
+// inventoryRoot returns command options that serve the given inventory.
+func inventoryRoot(inv domain.Inventory) cli.Options {
+	return cli.Options{
+		NewInventory: func() (domain.Inventory, error) { return inv, nil },
+	}
 }
 
-func TestResolveServer_WhenNameOmittedAndSingleServer_ThenThatServerIsReturned(t *testing.T) {
-	// Given
-	want := domain.Server{Name: "proxy-1", Address: "192.0.2.10", Port: 22, User: "root", KeyPath: "/keys/one"}
-	inv := testInventory(t, want)
+func TestResolveServer_ResolvesTheServerToWorkWith(t *testing.T) {
+	t.Parallel()
 
-	// When
-	got, err := cli.ResolveServer(context.Background(), inv, "")
+	t.Run("when_a_name_is_given_then_that_server_is_returned", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
-	assert.Equal(t, want, got)
-}
+		// Given
+		want := domain.Server{Name: "proxy-1", Address: "192.0.2.10", Port: 22, User: "root", KeyPath: "/keys/one"}
+		inv := testInventory(t, want, domain.Server{Name: "proxy-2"})
 
-func TestResolveServer_WhenNameOmittedAndSeveralServers_ThenErrorNamesThem(t *testing.T) {
-	// Given
-	inv := testInventory(t,
-		domain.Server{Name: "proxy-1"},
-		domain.Server{Name: "proxy-2"},
-	)
+		// When
+		got, err := cli.ResolveServer(context.Background(), inv, "proxy-1")
 
-	// When
-	_, err := cli.ResolveServer(context.Background(), inv, "")
+		// Then
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "proxy-1, proxy-2")
-}
+	t.Run("when_the_name_is_omitted_and_there_is_one_server_then_that_server_is_returned", func(t *testing.T) {
+		t.Parallel()
 
-func TestResolveServer_WhenNameOmittedAndNoServers_ThenError(t *testing.T) {
-	// Given
-	inv := testInventory(t)
+		// Given
+		want := domain.Server{Name: "proxy-1", Address: "192.0.2.10", Port: 22, User: "root", KeyPath: "/keys/one"}
+		inv := testInventory(t, want)
 
-	// When
-	_, err := cli.ResolveServer(context.Background(), inv, "")
+		// When
+		got, err := cli.ResolveServer(context.Background(), inv, "")
 
-	// Then
-	require.ErrorIs(t, err, domain.ErrServerNotFound)
-}
+		// Then
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
 
-func TestResolveServer_WhenNameUnknown_ThenErrorNamesAvailableServers(t *testing.T) {
-	// Given
-	inv := testInventory(t,
-		domain.Server{Name: "proxy-1"},
-		domain.Server{Name: "proxy-2"},
-	)
+	t.Run("when_the_name_is_omitted_and_there_are_several_servers_then_the_error_names_them", func(t *testing.T) {
+		t.Parallel()
 
-	// When
-	_, err := cli.ResolveServer(context.Background(), inv, "nope")
+		// Given
+		inv := testInventory(t,
+			domain.Server{Name: "proxy-1"},
+			domain.Server{Name: "proxy-2"},
+		)
 
-	// Then
-	require.ErrorIs(t, err, domain.ErrServerNotFound)
-	assert.ErrorContains(t, err, "proxy-1, proxy-2")
+		// When
+		_, err := cli.ResolveServer(context.Background(), inv, "")
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "proxy-1, proxy-2")
+	})
+
+	t.Run("when_the_name_is_omitted_and_there_are_no_servers_then_the_error_is_reported", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		inv := testInventory(t)
+
+		// When
+		_, err := cli.ResolveServer(context.Background(), inv, "")
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrServerNotFound)
+	})
+
+	t.Run("when_the_name_is_unknown_then_the_error_names_the_available_servers", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		inv := testInventory(t,
+			domain.Server{Name: "proxy-1"},
+			domain.Server{Name: "proxy-2"},
+		)
+
+		// When
+		_, err := cli.ResolveServer(context.Background(), inv, "nope")
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrServerNotFound)
+		assert.ErrorContains(t, err, "proxy-1, proxy-2")
+	})
 }
