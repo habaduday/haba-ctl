@@ -17,9 +17,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/agentbin"
-	"github.com/habaduday/haba-proxy/internal/application/deploy"
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/agentbin"
+	"github.com/habaduday/haba-ctl/internal/application/deploy"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
 // serverName is the name of the server in the list of the run.
@@ -34,6 +34,29 @@ func forgetRunState(t *testing.T) {
 	_ = os.Remove(filepath.Join(configDir, "habapm", "config.json"))
 }
 
+// waitForAgent waits until the agent on the server answers echo_ok and fails
+// the test when it does not answer within the timeout.
+func waitForAgent(t *testing.T, timeout time.Duration) {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		stdout, _, exit := runHabapm("agent", "exec", "echo_ok")
+		if exit == 0 && strings.Contains(stdout, "OK") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the agent did not answer within %s", timeout)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// TestDeploy_WhenFreshServer_ThenAgentIsInstalledAndWorks shares the Docker
+// Compose server and the habapm configuration directory with the other e2e
+// tests, so it stays serial.
+//
+//nolint:paralleltest // shares the Docker Compose server and the habapm configuration directory with the other e2e tests
 func TestDeploy_WhenFreshServer_ThenAgentIsInstalledAndWorks(t *testing.T) {
 	// Given a fresh server
 	rebuildServer(t)
@@ -95,6 +118,11 @@ func TestDeploy_WhenFreshServer_ThenAgentIsInstalledAndWorks(t *testing.T) {
 	assert.Contains(t, status, "echo_ok")
 }
 
+// TestDeploy_WhenRunAgain_ThenBinaryIsReplacedAndTokenKept shares the Docker
+// Compose server and the habapm configuration directory with the other e2e
+// tests, so it stays serial.
+//
+//nolint:paralleltest // shares the Docker Compose server and the habapm configuration directory with the other e2e tests
 func TestDeploy_WhenRunAgain_ThenBinaryIsReplacedAndTokenKept(t *testing.T) {
 	// Given a server with the agent installed
 	ensureAgentInstalled(t)
@@ -134,47 +162,31 @@ func TestDeploy_WhenRunAgain_ThenBinaryIsReplacedAndTokenKept(t *testing.T) {
 	assert.Equal(t, "OK\n", stdout2)
 }
 
-func TestAgentService_WhenItIsKilled_ThenSystemdRestartsIt(t *testing.T) {
+// TestAgentService_KeepsTheAgentRunning shares the Docker Compose server and
+// the habapm configuration directory with the other e2e tests, so it stays
+// serial.
+//
+//nolint:paralleltest // shares the Docker Compose server and the habapm configuration directory with the other e2e tests
+func TestAgentService_KeepsTheAgentRunning(t *testing.T) {
 	// Given a server with the agent installed
 	ensureAgentInstalled(t)
 
-	// When the agent process is killed
-	_, code := execServer(t, "systemctl kill -s SIGKILL habapa")
-	require.Equal(t, 0, code)
+	t.Run("when_the_agent_is_killed_then_systemd_restarts_it", func(t *testing.T) {
+		// When the agent process is killed
+		_, code := execServer(t, "systemctl kill -s SIGKILL habapa")
+		require.Equal(t, 0, code)
 
-	// Then it answers again within ten seconds, without a deployment
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		stdout, _, exit := runHabapm("agent", "exec", "echo_ok")
-		if exit == 0 && strings.Contains(stdout, "OK") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the agent did not answer within ten seconds after the kill")
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-}
+		// Then it answers again within ten seconds, without a deployment
+		waitForAgent(t, 10*time.Second)
+	})
 
-func TestAgentService_WhenServerReboots_ThenAgentStartsByItself(t *testing.T) {
-	// Given a server with the agent installed
-	ensureAgentInstalled(t)
+	t.Run("when_the_server_reboots_then_the_agent_starts_by_itself", func(t *testing.T) {
+		// When the server reboots
+		restartServer(t)
 
-	// When the server reboots
-	restartServer(t)
-
-	// Then the agent starts by itself, without a new deployment
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		stdout, _, exit := runHabapm("agent", "exec", "echo_ok")
-		if exit == 0 && strings.Contains(stdout, "OK") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the agent did not start by itself after the reboot")
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
+		// Then the agent starts by itself, without a new deployment
+		waitForAgent(t, 30*time.Second)
+	})
 }
 
 // embeddedSHA256 is the checksum of the embedded agent binary for the host

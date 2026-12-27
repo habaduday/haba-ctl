@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
 // rewriteServer replaces the entry of the run's server list, as the user's
@@ -39,6 +39,11 @@ func rewriteServer(t *testing.T, server domain.Server) {
 	require.NoError(t, os.WriteFile(path, rewritten, 0o600))
 }
 
+// TestAgentCommands_WhenStoredTokenIsWrong_ThenDeployAgainRestoresAccess
+// shares the Docker Compose server and the habapm configuration directory
+// with the other e2e tests, so it stays serial.
+//
+//nolint:paralleltest // shares the Docker Compose server and the habapm configuration directory with the other e2e tests
 func TestAgentCommands_WhenStoredTokenIsWrong_ThenDeployAgainRestoresAccess(t *testing.T) {
 	// Given a server with the agent installed
 	ensureAgentInstalled(t)
