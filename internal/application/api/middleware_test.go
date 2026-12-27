@@ -9,100 +9,124 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/application/api"
+	"github.com/habaduday/haba-ctl/internal/application/api"
 )
 
-func TestExtractBearerToken_WhenCaseInsensitiveBearer_ThenExtractsToken(t *testing.T) {
-	// Given
-	header := http.Header{}
-	header.Set("Authorization", "bEaReR secret-token")
-
-	// When
-	token, ok := api.ExtractBearerToken(header)
-
-	// Then
-	require.True(t, ok)
-	assert.Equal(t, "secret-token", token)
-}
-
-func TestExtractBearerToken_WhenMissingOrWrongScheme_ThenReturnsFalse(t *testing.T) {
-	// Given
-	missing := http.Header{}
-	wrong := http.Header{}
-	wrong.Set("Authorization", "Basic dXNlcjpwYXNz")
-
-	// When
-	_, okMissing := api.ExtractBearerToken(missing)
-	_, okWrong := api.ExtractBearerToken(wrong)
-
-	// Then
-	assert.False(t, okMissing)
-	assert.False(t, okWrong)
-}
-
-func TestDocsAuthMiddleware_WhenDocsWithoutToken_ThenReturns401JSON(t *testing.T) {
-	// Given
-	security := api.NewSecurityHandler("secret-token")
-	mw := api.DocsAuthMiddleware(security)
-	called := false
-	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		called = true
+// nextOK returns a handler that records that it was called and answers 200.
+func nextOK(called *bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		*called = true
 		w.WriteHeader(http.StatusOK)
 	})
-	handler := mw(next)
-	req := httptest.NewRequest(http.MethodGet, "/docs/openapi.json", nil)
-	rec := httptest.NewRecorder()
-
-	// When
-	handler.ServeHTTP(rec, req)
-
-	// Then
-	assert.False(t, called)
-	require.Equal(t, http.StatusUnauthorized, rec.Code)
-	var body map[string]string
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
-	assert.Equal(t, "unauthorized", body["error"])
 }
 
-func TestDocsAuthMiddleware_WhenDocsWithValidToken_ThenCallsNext(t *testing.T) {
-	// Given
-	security := api.NewSecurityHandler("secret-token")
-	mw := api.DocsAuthMiddleware(security)
-	called := false
-	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		called = true
-		w.WriteHeader(http.StatusOK)
+func TestExtractBearerToken_ParsesAuthorizationHeader(t *testing.T) {
+	t.Parallel()
+
+	t.Run("when_the_bearer_scheme_is_written_in_any_case_then_the_token_is_extracted", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		header := http.Header{}
+		header.Set("Authorization", "bEaReR secret-token")
+
+		// When
+		token, ok := api.ExtractBearerToken(header)
+
+		// Then
+		require.True(t, ok)
+		assert.Equal(t, "secret-token", token)
 	})
-	handler := mw(next)
-	req := httptest.NewRequest(http.MethodGet, "/docs", nil)
-	req.Header.Set("Authorization", "Bearer secret-token")
-	rec := httptest.NewRecorder()
 
-	// When
-	handler.ServeHTTP(rec, req)
+	t.Run("when_the_authorization_header_is_missing_then_no_token_is_reported", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	assert.True(t, called)
-	require.Equal(t, http.StatusOK, rec.Code)
+		// Given
+		header := http.Header{}
+
+		// When
+		_, ok := api.ExtractBearerToken(header)
+
+		// Then
+		assert.False(t, ok)
+	})
+
+	t.Run("when_the_scheme_is_not_bearer_then_no_token_is_reported", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		header := http.Header{}
+		header.Set("Authorization", "Basic dXNlcjpwYXNz")
+
+		// When
+		_, ok := api.ExtractBearerToken(header)
+
+		// Then
+		assert.False(t, ok)
+	})
 }
 
-func TestDocsAuthMiddleware_WhenNonDocsPath_ThenPassesThrough(t *testing.T) {
-	// Given
-	security := api.NewSecurityHandler("secret-token")
+func TestDocsAuthMiddleware_GuardsDocsEndpoint(t *testing.T) {
+	t.Parallel()
+
+	// The security handler and the middleware are read-only, so they are
+	// built once; the called flag and the next handler are written by the
+	// request and are created inside each subtest.
+	security := api.NewSecurityHandler(secretToken)
 	mw := api.DocsAuthMiddleware(security)
-	called := false
-	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		called = true
-		w.WriteHeader(http.StatusOK)
+
+	t.Run("when_the_docs_are_requested_without_a_token_then_401_json_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		called := false
+		handler := mw(nextOK(&called))
+		req := httptest.NewRequest(http.MethodGet, "/docs/openapi.json", nil)
+		rec := httptest.NewRecorder()
+
+		// When
+		handler.ServeHTTP(rec, req)
+
+		// Then
+		assert.False(t, called)
+		require.Equal(t, http.StatusUnauthorized, rec.Code)
+		var body map[string]string
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		assert.Equal(t, "unauthorized", body["error"])
 	})
-	handler := mw(next)
-	req := httptest.NewRequest(http.MethodGet, "/docsomething", nil)
-	rec := httptest.NewRecorder()
 
-	// When
-	handler.ServeHTTP(rec, req)
+	t.Run("when_the_docs_are_requested_with_a_valid_token_then_next_is_called", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	assert.True(t, called)
-	require.Equal(t, http.StatusOK, rec.Code)
+		// Given
+		called := false
+		handler := mw(nextOK(&called))
+		req := httptest.NewRequest(http.MethodGet, "/docs", nil)
+		req.Header.Set("Authorization", "Bearer "+secretToken)
+		rec := httptest.NewRecorder()
+
+		// When
+		handler.ServeHTTP(rec, req)
+
+		// Then
+		assert.True(t, called)
+		require.Equal(t, http.StatusOK, rec.Code)
+	})
+
+	t.Run("when_the_path_is_not_the_docs_then_the_request_passes_through", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		called := false
+		handler := mw(nextOK(&called))
+		req := httptest.NewRequest(http.MethodGet, "/docsomething", nil)
+		rec := httptest.NewRecorder()
+
+		// When
+		handler.ServeHTTP(rec, req)
+
+		// Then
+		assert.True(t, called)
+		require.Equal(t, http.StatusOK, rec.Code)
+	})
 }

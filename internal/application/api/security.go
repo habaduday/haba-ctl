@@ -4,8 +4,8 @@ import (
 	"context"
 	"crypto/subtle"
 
-	"github.com/habaduday/haba-proxy/internal/application/api/gen"
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/application/api/gen"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
 var _ gen.SecurityHandler = (*SecurityHandler)(nil)

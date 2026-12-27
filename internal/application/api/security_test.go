@@ -7,53 +7,65 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/application/api"
-	"github.com/habaduday/haba-proxy/internal/application/api/gen"
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/application/api"
+	"github.com/habaduday/haba-ctl/internal/application/api/gen"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
-func TestSecurityHandler_HandleBearerAuth_WhenTokenMatches_ThenAccepts(t *testing.T) {
-	// Given
-	handler := api.NewSecurityHandler("secret-token")
-	ctx := context.Background()
+func TestSecurityHandler_HandleBearerAuth_ValidatesBearerToken(t *testing.T) {
+	t.Parallel()
 
-	// When
-	gotCtx, err := handler.HandleBearerAuth(ctx, gen.GetJobOperation, gen.BearerAuth{Token: "secret-token"})
+	t.Run("when_the_token_matches_then_the_request_is_accepted", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
-	assert.Equal(t, ctx, gotCtx)
-}
+		// Given
+		handler := api.NewSecurityHandler(secretToken)
+		ctx := context.Background()
 
-func TestSecurityHandler_HandleBearerAuth_WhenTokenMismatches_ThenReturnsUnauthorized(t *testing.T) {
-	// Given
-	handler := api.NewSecurityHandler("secret-token")
+		// When
+		gotCtx, err := handler.HandleBearerAuth(ctx, gen.GetJobOperation, gen.BearerAuth{Token: secretToken})
 
-	// When
-	_, err := handler.HandleBearerAuth(context.Background(), gen.GetJobOperation, gen.BearerAuth{Token: "wrong"})
+		// Then
+		require.NoError(t, err)
+		assert.Equal(t, ctx, gotCtx)
+	})
 
-	// Then
-	require.ErrorIs(t, err, domain.ErrUnauthorized)
-}
+	t.Run("when_the_token_mismatches_then_unauthorized_is_returned", func(t *testing.T) {
+		t.Parallel()
 
-func TestSecurityHandler_HandleBearerAuth_WhenTokenEmpty_ThenReturnsUnauthorized(t *testing.T) {
-	// Given
-	handler := api.NewSecurityHandler("secret-token")
+		// Given
+		handler := api.NewSecurityHandler(secretToken)
 
-	// When
-	_, err := handler.HandleBearerAuth(context.Background(), gen.GetJobOperation, gen.BearerAuth{Token: ""})
+		// When
+		_, err := handler.HandleBearerAuth(context.Background(), gen.GetJobOperation, gen.BearerAuth{Token: "wrong"})
 
-	// Then
-	require.ErrorIs(t, err, domain.ErrUnauthorized)
-}
+		// Then
+		require.ErrorIs(t, err, domain.ErrUnauthorized)
+	})
 
-func TestSecurityHandler_HandleBearerAuth_WhenConfiguredTokenEmpty_ThenRejectsEverything(t *testing.T) {
-	// Given
-	handler := api.NewSecurityHandler("")
+	t.Run("when_the_token_is_empty_then_unauthorized_is_returned", func(t *testing.T) {
+		t.Parallel()
 
-	// When
-	_, err := handler.HandleBearerAuth(context.Background(), gen.GetJobOperation, gen.BearerAuth{Token: ""})
+		// Given
+		handler := api.NewSecurityHandler(secretToken)
 
-	// Then
-	require.ErrorIs(t, err, domain.ErrUnauthorized)
+		// When
+		_, err := handler.HandleBearerAuth(context.Background(), gen.GetJobOperation, gen.BearerAuth{Token: ""})
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrUnauthorized)
+	})
+
+	t.Run("when_the_configured_token_is_empty_then_every_token_is_rejected", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		handler := api.NewSecurityHandler("")
+
+		// When
+		_, err := handler.HandleBearerAuth(context.Background(), gen.GetJobOperation, gen.BearerAuth{Token: ""})
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrUnauthorized)
+	})
 }
