@@ -19,11 +19,11 @@ import (
 	"github.com/habaduday/go-lib/http/restapi"
 	"github.com/habaduday/go-lib/observability"
 
-	"github.com/habaduday/haba-proxy/docs"
-	"github.com/habaduday/haba-proxy/internal/application/api"
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/command"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/jobstore"
+	"github.com/habaduday/haba-ctl/docs"
+	"github.com/habaduday/haba-ctl/internal/application/api"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/command"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/jobstore"
 )
 
 const (

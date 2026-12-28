@@ -1,4 +1,4 @@
-# HABA-proxy roadmap
+# HABA-CTL roadmap
 
 This file is the map of the project: where it stands, where it is going, and why
 things are the way they are. It is not a specification. Behavior is specified in
@@ -10,7 +10,7 @@ changes.
 
 ## 1. What is being built
 
-HABA-proxy installs and runs a proxy chain for its user:
+HABA-CTL installs and runs a proxy chain for its user:
 
 ```
 local service -> first server -> optional second server -> internet

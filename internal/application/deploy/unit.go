@@ -6,7 +6,7 @@ package deploy
 // so it needs the real file system and the ability to gain privileges
 // through the programs it runs.
 const UnitText = `[Unit]
-Description=Haba proxy agent
+Description=Haba process agent
 After=network.target
 
 [Service]

@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
 const (
