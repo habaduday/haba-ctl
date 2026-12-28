@@ -1,7 +1,6 @@
 package cli_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,12 +12,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/application/agentclient"
-	"github.com/habaduday/haba-proxy/internal/application/agentclient/gen"
-	"github.com/habaduday/haba-proxy/internal/application/cli"
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/inventory"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/sshx"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient/gen"
+	"github.com/habaduday/haba-ctl/internal/application/cli"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/inventory"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/sshx"
 )
 
 // scriptAgent implements agentclient.Agent with scripted answers for the
@@ -49,11 +48,19 @@ func newScriptAgent() *scriptAgent {
 	}
 }
 
-func (a *scriptAgent) CheckVersion(context.Context, bool) error {
+func (a *scriptAgent) CheckVersion(_ context.Context, allowMismatch bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	return a.checkErr
+	if a.checkErr != nil {
+		return a.checkErr
+	}
+
+	if a.info.Version != domain.Version && !allowMismatch {
+		return &agentclient.VersionMismatchError{Agent: a.info.Version, Manager: domain.Version}
+	}
+
+	return nil
 }
 
 func (a *scriptAgent) Info(context.Context) (*gen.Info, error) {
@@ -160,93 +167,111 @@ func sessionOptions(t *testing.T, agent *scriptAgent, extraServers ...string) (c
 	return opts, opened, openedFor
 }
 
-func TestAgentExec_WhenEchoOkSucceeds_ThenPrintsOKAndExitsZero(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	agent.waitOut = "OK\n"
-	opts, _, _ := sessionOptions(t, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+func TestAgentExec_ReportsTheOperationOutcome(t *testing.T) {
+	t.Parallel()
 
-	// When
-	err := cli.Execute(root, []string{"agent", "exec", "echo_ok"})
+	t.Run("when_the_job_succeeds_then_its_output_is_printed_and_the_exit_status_is_zero", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
-	assert.Equal(t, "OK\n", stdout.String())
-	assert.Empty(t, stderr.String())
-}
+		// Given
+		agent := newScriptAgent()
+		agent.waitOut = "OK\n"
+		opts, _, _ := sessionOptions(t, agent)
+		root, stdout, stderr := newTestRoot(t, opts)
 
-func TestAgentExec_WhenJobFails_ThenExitsNonZeroWithOutput(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	agent.job = &gen.Job{ID: "job-1", Status: gen.JobStatusFailed, ExitCode: gen.NewOptNilInt(2), Error: gen.NewOptNilString("the command broke")}
-	agent.waitOut = "partial output\n"
-	opts, _, _ := sessionOptions(t, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+		// When
+		err := cli.Execute(root, []string{"agent", "exec", "echo_ok"})
 
-	// When
-	err := cli.Execute(root, []string{"agent", "exec", "echo_ok"})
+		// Then
+		require.NoError(t, err)
+		assert.Equal(t, "OK\n", stdout.String())
+		assert.Empty(t, stderr.String())
+	})
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "exit status 2")
-	assert.Contains(t, stdout.String(), "partial output")
-}
+	t.Run("when_the_job_fails_then_the_error_names_the_exit_status_and_the_output_is_printed", func(t *testing.T) {
+		t.Parallel()
 
-func TestAgentExec_WhenOperationUnknownToHabapm_ThenReportedWithoutConnection(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	opts, opened, _ := sessionOptions(t, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+		// Given
+		agent := newScriptAgent()
+		agent.job = &gen.Job{ID: "job-1", Status: gen.JobStatusFailed, ExitCode: gen.NewOptNilInt(2), Error: gen.NewOptNilString("the command broke")}
+		agent.waitOut = "partial output\n"
+		opts, _, _ := sessionOptions(t, agent)
+		root, stdout, _ := newTestRoot(t, opts)
 
-	// When
-	err := cli.Execute(root, []string{"agent", "exec", "install_docker"})
+		// When
+		err := cli.Execute(root, []string{"agent", "exec", "echo_ok"})
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "install_docker")
-	assert.ErrorContains(t, err, "echo_ok")
-	assert.False(t, *opened, "no session must be opened for an unknown operation")
-}
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "exit status 2")
+		assert.Contains(t, stdout.String(), "partial output")
+	})
 
-func TestAgentExec_WhenAgentLacksOperation_ThenAgentErrorReported(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	agent.startErr = fmt.Errorf("%w: the operation is not supported", agentclient.ErrAgentError)
-	opts, _, _ := sessionOptions(t, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+	t.Run("when_the_operation_is_unknown_to_habapm_then_the_error_is_reported_without_a_connection", func(t *testing.T) {
+		t.Parallel()
 
-	// When
-	err := cli.Execute(root, []string{"agent", "exec", "echo_ok"})
+		// Given
+		agent := newScriptAgent()
+		opts, opened, _ := sessionOptions(t, agent)
+		root, _, _ := newTestRoot(t, opts)
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "srv-1")
-	assert.ErrorContains(t, err, "not supported")
+		// When
+		err := cli.Execute(root, []string{"agent", "exec", "install_docker"})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "install_docker")
+		assert.ErrorContains(t, err, "echo_ok")
+		assert.False(t, *opened, "no session must be opened for an unknown operation")
+	})
+
+	t.Run("when_the_agent_lacks_the_operation_then_the_agent_error_names_the_server", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		agent := newScriptAgent()
+		agent.startErr = fmt.Errorf("%w: the operation is not supported", agentclient.ErrAgentError)
+		opts, _, _ := sessionOptions(t, agent)
+		root, _, _ := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{"agent", "exec", "echo_ok"})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "srv-1")
+		assert.ErrorContains(t, err, "not supported")
+	})
+
+	t.Run("when_the_command_is_interrupted_before_the_job_starts_then_it_is_reported_as_interrupted", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		agent := newScriptAgent()
+		agent.checkErr = fmt.Errorf("asking the agent failed: %w", context.Canceled)
+		opts, opened, _ := sessionOptions(t, agent)
+		root, _, _ := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{"agent", "exec", "echo_ok"})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "interrupted")
+		assert.NotContains(t, err.Error(), "not reachable", "an interrupt is not a missing agent")
+		assert.True(t, *opened, "the session was open when the command was interrupted")
+	})
 }
 
 func TestAgentExec_WhenInterrupted_ThenCancelRequestSent(t *testing.T) {
+	t.Parallel()
+
 	// Given
-	var stdout, stderr bytes.Buffer
 	agent := newScriptAgent()
 	agent.waitBegan = make(chan struct{})
 	agent.waitHold = make(chan struct{})
 	opts, _, _ := sessionOptions(t, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+	root, _, _ := newTestRoot(t, opts)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	root.SetContext(ctx)
@@ -272,180 +297,164 @@ func TestAgentExec_WhenInterrupted_ThenCancelRequestSent(t *testing.T) {
 	assert.Equal(t, 1, agent.cancelCount(), "the agent must be asked to cancel the job")
 }
 
-func TestAgentStatus_WhenAgentAnswers_ThenFieldsPrinted(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	opts, _, _ := sessionOptions(t, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+func TestAgentStatus_ShowsTheAgentInformation(t *testing.T) {
+	t.Parallel()
 
-	// When
-	err := cli.Execute(root, []string{"agent", "status"})
+	t.Run("when_the_agent_answers_then_its_fields_are_printed", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
-	out := stdout.String()
-	assert.Contains(t, out, domain.Version)
-	assert.Contains(t, out, "proxy-1")
-	assert.Contains(t, out, "linux")
-	assert.Contains(t, out, "amd64")
-	assert.Contains(t, out, "echo_ok")
+		// Given
+		agent := newScriptAgent()
+		opts, _, _ := sessionOptions(t, agent)
+		root, stdout, _ := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{"agent", "status"})
+
+		// Then
+		require.NoError(t, err)
+		out := stdout.String()
+		assert.Contains(t, out, domain.Version)
+		assert.Contains(t, out, "proxy-1")
+		assert.Contains(t, out, "linux")
+		assert.Contains(t, out, "amd64")
+		assert.Contains(t, out, "echo_ok")
+	})
+
+	t.Run("when_the_version_mismatch_is_allowed_then_the_status_is_still_printed", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		agent := newScriptAgent()
+		agent.info.Version = "9.9.9"
+		opts, _, _ := sessionOptions(t, agent)
+		root, stdout, _ := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{"agent", "status", "--allow-version-mismatch"})
+
+		// Then
+		require.NoError(t, err)
+		assert.Contains(t, stdout.String(), "9.9.9")
+	})
+
+	t.Run("when_a_server_is_named_then_that_server_is_used", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		agent := newScriptAgent()
+		opts, _, openedFor := sessionOptions(t, agent, "srv-2")
+		root, stdout, _ := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{"agent", "status", "srv-2"})
+
+		// Then
+		require.NoError(t, err)
+		require.NotNil(t, openedFor)
+		assert.Equal(t, "srv-2", openedFor.Name, "the named server must be used")
+		assert.Contains(t, stdout.String(), "proxy-1")
+	})
 }
 
-func TestAgentStatus_WhenVersionMismatchErrorAllowed_ThenStatusPrinted(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	agent.info.Version = "9.9.9"
-	opts, _, _ := sessionOptions(t, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+func TestAgentCommands_ReportsAgentRequestFailures(t *testing.T) {
+	t.Parallel()
 
-	// When
-	err := cli.Execute(root, []string{"agent", "status", "--allow-version-mismatch"})
+	t.Run("when_the_agent_reports_an_error_then_the_server_name_and_message_are_printed", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
-	assert.Contains(t, stdout.String(), "9.9.9")
+		// Given
+		agent := newScriptAgent()
+		agent.infoErr = fmt.Errorf("%w: internal failure", agentclient.ErrAgentError)
+		opts, _, _ := sessionOptions(t, agent)
+		root, _, stderr := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{"agent", "status"})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "srv-1")
+		assert.ErrorContains(t, err, "internal failure")
+		assert.NotContains(t, stderr.String(), "goroutine", "no stack trace is printed")
+	})
+
+	t.Run("when_the_agent_is_not_reachable_then_the_error_hints_to_deploy", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		agent := newScriptAgent()
+		agent.infoErr = errors.New("connection refused")
+		opts, _, _ := sessionOptions(t, agent)
+		root, _, _ := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{"agent", "status"})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "srv-1")
+		assert.ErrorContains(t, err, "not reachable")
+		assert.ErrorContains(t, err, "habapm agent deploy srv-1")
+	})
+
+	t.Run("when_the_token_is_rejected_then_the_error_hints_to_deploy_again", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		agent := newScriptAgent()
+		agent.infoErr = fmt.Errorf("%w; deploy the agent again", agentclient.ErrTokenRejected)
+		opts, _, _ := sessionOptions(t, agent)
+		root, _, _ := newTestRoot(t, opts)
+
+		// When
+		err := cli.Execute(root, []string{"agent", "status"})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "srv-1")
+		assert.ErrorContains(t, err, "token was not accepted")
+		assert.ErrorContains(t, err, "habapm agent deploy srv-1")
+	})
 }
 
-func TestAgentCommands_WhenAgentError_ThenServerNameAndMessagePrinted(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	agent.infoErr = fmt.Errorf("%w: internal failure", agentclient.ErrAgentError)
-	opts, _, _ := sessionOptions(t, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+func TestAgentExec_ResolvesTheServerFromTheArguments(t *testing.T) {
+	t.Parallel()
 
-	// When
-	err := cli.Execute(root, []string{"agent", "status"})
+	t.Run("when_a_server_is_named_then_that_server_is_used", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "srv-1")
-	assert.ErrorContains(t, err, "internal failure")
-	assert.NotContains(t, stderr.String(), "goroutine", "no stack trace is printed")
-}
+		// Given
+		agent := newScriptAgent()
+		agent.waitOut = "OK\n"
+		opts, _, openedFor := sessionOptions(t, agent, "srv-2")
+		root, stdout, _ := newTestRoot(t, opts)
 
-func TestAgentCommands_WhenAgentUnreachable_ThenHintToDeploy(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	agent.infoErr = errors.New("connection refused")
-	opts, _, _ := sessionOptions(t, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+		// When
+		err := cli.Execute(root, []string{"agent", "exec", "echo_ok", "srv-2"})
 
-	// When
-	err := cli.Execute(root, []string{"agent", "status"})
+		// Then
+		require.NoError(t, err)
+		require.NotNil(t, openedFor)
+		assert.Equal(t, "srv-2", openedFor.Name, "the named server must be used")
+		assert.Equal(t, "OK\n", stdout.String())
+	})
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "srv-1")
-	assert.ErrorContains(t, err, "not reachable")
-	assert.ErrorContains(t, err, "habapm agent deploy srv-1")
-}
+	t.Run("when_the_name_is_omitted_and_several_servers_exist_then_the_error_names_them", func(t *testing.T) {
+		t.Parallel()
 
-func TestAgentCommands_WhenTokenRejected_ThenHintToDeployAgain(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	agent.infoErr = fmt.Errorf("%w; deploy the agent again", agentclient.ErrTokenRejected)
-	opts, _, _ := sessionOptions(t, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+		// Given
+		agent := newScriptAgent()
+		opts, opened, _ := sessionOptions(t, agent, "srv-2")
+		root, _, _ := newTestRoot(t, opts)
 
-	// When
-	err := cli.Execute(root, []string{"agent", "status"})
+		// When
+		err := cli.Execute(root, []string{"agent", "exec", "echo_ok"})
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "srv-1")
-	assert.ErrorContains(t, err, "token was not accepted")
-	assert.ErrorContains(t, err, "habapm agent deploy srv-1")
-}
-
-func TestAgentExec_WhenServerNamed_ThenThatServerIsUsed(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	agent.waitOut = "OK\n"
-	opts, _, openedFor := sessionOptions(t, agent, "srv-2")
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-
-	// When
-	err := cli.Execute(root, []string{"agent", "exec", "echo_ok", "srv-2"})
-
-	// Then
-	require.NoError(t, err)
-	require.NotNil(t, openedFor)
-	assert.Equal(t, "srv-2", openedFor.Name, "the named server must be used")
-	assert.Equal(t, "OK\n", stdout.String())
-}
-
-func TestAgentExec_WhenNameOmittedAndSeveralServers_ThenErrorNamesServers(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	opts, opened, _ := sessionOptions(t, agent, "srv-2")
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-
-	// When
-	err := cli.Execute(root, []string{"agent", "exec", "echo_ok"})
-
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "srv-1")
-	assert.ErrorContains(t, err, "srv-2")
-	assert.False(t, *opened, "no session must be opened without a server name")
-}
-
-func TestAgentStatus_WhenServerNamed_ThenThatServerIsUsed(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	opts, _, openedFor := sessionOptions(t, agent, "srv-2")
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-
-	// When
-	err := cli.Execute(root, []string{"agent", "status", "srv-2"})
-
-	// Then
-	require.NoError(t, err)
-	require.NotNil(t, openedFor)
-	assert.Equal(t, "srv-2", openedFor.Name, "the named server must be used")
-	assert.Contains(t, stdout.String(), "proxy-1")
-}
-
-func TestAgentExec_WhenInterruptedBeforeTheJobStarts_ThenReportedAsInterrupted(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	agent := newScriptAgent()
-	agent.checkErr = fmt.Errorf("asking the agent failed: %w", context.Canceled)
-	opts, opened, _ := sessionOptions(t, agent)
-	root := cli.NewRootCommand(opts)
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-
-	// When
-	err := cli.Execute(root, []string{"agent", "exec", "echo_ok"})
-
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "interrupted")
-	assert.NotContains(t, err.Error(), "not reachable", "an interrupt is not a missing agent")
-	assert.True(t, *opened, "the session was open when the command was interrupted")
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "srv-1")
+		assert.ErrorContains(t, err, "srv-2")
+		assert.False(t, *opened, "no session must be opened without a server name")
+	})
 }

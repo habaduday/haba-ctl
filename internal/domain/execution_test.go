@@ -4,9 +4,10 @@ import (
 	"context"
 	"io"
 	"sync"
+	"testing"
 	"time"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
 type fakeExecution struct {
@@ -178,4 +179,109 @@ func (e *compositeExecution) Wait() (*int, error) {
 	<-e.done
 	code := 0
 	return &code, nil
+}
+
+// runCounter records how many operations ran at the same time.
+type runCounter struct {
+	mu        sync.Mutex
+	active    int
+	maxActive int
+}
+
+// track enters a run: it bumps the active count, records the maximum and
+// returns the function that leaves the run.
+func (c *runCounter) track() func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.active++
+	if c.active > c.maxActive {
+		c.maxActive = c.active
+	}
+
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+
+		c.active--
+	}
+}
+
+// max reports the highest concurrency track has seen.
+func (c *runCounter) max() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.maxActive
+}
+
+// countingLockedRun returns an operation whose run records its concurrency in
+// the counter and gates the execution: it signals started and stops when
+// release is closed.
+func countingLockedRun(counter *runCounter, name string, started, release chan struct{}) domain.Operation {
+	return domain.Operation{
+		Name:  name,
+		Locks: []string{"apt"},
+		Run: func(context.Context) (domain.Execution, error) {
+			defer counter.track()()
+
+			return gatedExecution(started, release), nil
+		},
+	}
+}
+
+// seededJob returns a job record for the sweep store fixtures; a zero finish
+// time leaves the job unfinished.
+func seededJob(id string, status domain.JobStatus, finishedAt time.Time) domain.Job {
+	job := domain.Job{
+		ID:        id,
+		Operation: "x",
+		Status:    status,
+		CreatedAt: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC),
+	}
+	if !finishedAt.IsZero() {
+		f := finishedAt
+		job.FinishedAt = &f
+	}
+
+	return job
+}
+
+// assertClosed asserts that the channel is closed, failing the test with the
+// given message when it is not.
+func assertClosed(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+
+	select {
+	case <-ch:
+	default:
+		t.Fatal(msg)
+	}
+}
+
+// newErrorSink returns a receive-only error channel with room for n errors
+// and the OnError callback that sends into it without blocking.
+func newErrorSink(n int) (<-chan error, func(error)) {
+	ch := make(chan error, n)
+
+	return ch, func(err error) {
+		select {
+		case ch <- err:
+		default:
+		}
+	}
+}
+
+// awaitReportedError waits for an error on the sink and fails the test when
+// none arrives within two seconds.
+func awaitReportedError(t *testing.T, ch <-chan error) error {
+	t.Helper()
+
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatal("the error was not reported")
+		return nil
+	}
 }

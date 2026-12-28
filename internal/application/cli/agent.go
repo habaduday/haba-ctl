@@ -16,10 +16,10 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/habaduday/haba-proxy/internal/application/agentclient"
-	"github.com/habaduday/haba-proxy/internal/application/deploy"
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/sshx"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient"
+	"github.com/habaduday/haba-ctl/internal/application/deploy"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/sshx"
 )
 
 // defaultSSHPort is used when the address of a new server has no port.

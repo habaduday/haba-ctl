@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/application/cli"
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/application/cli"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
 // failingCommand returns a command whose body always fails.
@@ -23,46 +23,61 @@ func failingCommand() *cobra.Command {
 	}
 }
 
-func TestExecute_WhenCommandFails_ThenPlainErrorOnStderrAndNoUsage(t *testing.T) {
-	// Given
+// newTestRoot builds the root command with the given options and captures
+// its output in buffers. It must be called inside every test or subtest:
+// cli.Execute mutates the root command.
+func newTestRoot(t *testing.T, opts cli.Options) (*cobra.Command, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+
 	var stdout, stderr bytes.Buffer
-	root := cli.NewRootCommand(cli.Options{})
+	root := cli.NewRootCommand(opts)
 	root.SetOut(&stdout)
 	root.SetErr(&stderr)
-	root.AddCommand(failingCommand())
 
-	// When
-	err := cli.Execute(root, []string{"fail"})
-
-	// Then
-	require.Error(t, err)
-	assert.Equal(t, "something broke\n", stderr.String())
-	assert.Empty(t, stdout.String())
-	assert.NotContains(t, stderr.String(), "Usage:")
+	return root, &stdout, &stderr
 }
 
-func TestExecute_WhenFlagIsUnknown_ThenUsageShown(t *testing.T) {
-	// Given
-	var stdout, stderr bytes.Buffer
-	root := cli.NewRootCommand(cli.Options{})
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
-	root.AddCommand(failingCommand())
+func TestExecute_ReportsErrors(t *testing.T) {
+	t.Parallel()
 
-	// When
-	err := cli.Execute(root, []string{"fail", "--no-such-flag"})
+	t.Run("when_a_command_body_fails_then_a_plain_error_is_printed_on_stderr_without_usage", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.Error(t, err)
-	assert.Contains(t, stdout.String(), "Usage:")
+		// Given
+		root, stdout, stderr := newTestRoot(t, cli.Options{})
+		root.AddCommand(failingCommand())
+
+		// When
+		err := cli.Execute(root, []string{"fail"})
+
+		// Then
+		require.Error(t, err)
+		assert.Equal(t, "something broke\n", stderr.String())
+		assert.Empty(t, stdout.String())
+		assert.NotContains(t, stderr.String(), "Usage:")
+	})
+
+	t.Run("when_the_flag_is_unknown_then_the_usage_is_shown", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		root, stdout, _ := newTestRoot(t, cli.Options{})
+		root.AddCommand(failingCommand())
+
+		// When
+		err := cli.Execute(root, []string{"fail", "--no-such-flag"})
+
+		// Then
+		require.Error(t, err)
+		assert.Contains(t, stdout.String(), "Usage:")
+	})
 }
 
 func TestRoot_WhenVersionFlag_ThenVersionPrinted(t *testing.T) {
+	t.Parallel()
+
 	// Given
-	var stdout, stderr bytes.Buffer
-	root := cli.NewRootCommand(cli.Options{})
-	root.SetOut(&stdout)
-	root.SetErr(&stderr)
+	root, stdout, stderr := newTestRoot(t, cli.Options{})
 
 	// When
 	err := cli.Execute(root, []string{"--version"})
@@ -74,6 +89,8 @@ func TestRoot_WhenVersionFlag_ThenVersionPrinted(t *testing.T) {
 }
 
 func TestRoot_WhenBuilt_ThenAgentAndServerGroupsExist(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	root := cli.NewRootCommand(cli.Options{})
 

@@ -8,11 +8,107 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/jobstore"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/jobstore"
 )
 
+func TestMemory_ReportsAnUnknownJob(t *testing.T) {
+	t.Parallel()
+
+	t.Run("when_get_is_called_for_an_unknown_job_then_job_not_found_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		store := jobstore.NewMemory()
+
+		// When
+		_, err := store.Get(context.Background(), "missing")
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrJobNotFound)
+	})
+
+	t.Run("when_update_is_called_for_an_unknown_job_then_job_not_found_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		store := jobstore.NewMemory()
+
+		// When
+		err := store.Update(context.Background(), domain.Job{ID: "missing"})
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrJobNotFound)
+	})
+
+	t.Run("when_set_truncated_is_called_for_an_unknown_job_then_job_not_found_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		store := jobstore.NewMemory()
+
+		// When
+		err := store.SetTruncated(context.Background(), "missing")
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrJobNotFound)
+	})
+
+	t.Run("when_read_output_is_called_for_an_unknown_job_then_job_not_found_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		store := jobstore.NewMemory()
+
+		// When
+		_, err := store.ReadOutput(context.Background(), "missing", 0)
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrJobNotFound)
+	})
+}
+
+func TestMemory_ReadOutput_HandlesOffsets(t *testing.T) {
+	t.Parallel()
+
+	t.Run("when_the_offset_is_beyond_the_end_then_invalid_offset_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		store := jobstore.NewMemory()
+		ctx := context.Background()
+		require.NoError(t, store.Create(ctx, domain.Job{ID: "job-1", Operation: "echo_ok"}))
+		require.NoError(t, store.AppendOutput(ctx, "job-1", []byte("abc")))
+
+		// When
+		_, err := store.ReadOutput(ctx, "job-1", 4)
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrInvalidOffset)
+	})
+
+	t.Run("when_the_offset_is_at_the_end_then_an_empty_chunk_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		store := jobstore.NewMemory()
+		ctx := context.Background()
+		require.NoError(t, store.Create(ctx, domain.Job{ID: "job-1", Operation: "echo_ok"}))
+		require.NoError(t, store.AppendOutput(ctx, "job-1", []byte("abc")))
+
+		// When
+		out, err := store.ReadOutput(ctx, "job-1", 3)
+
+		// Then
+		require.NoError(t, err)
+		assert.Empty(t, out.Output)
+		assert.Equal(t, 3, out.Offset)
+	})
+}
+
 func TestMemory_CreateAndGet_WhenJobStored_ThenReturnsCopy(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	store := jobstore.NewMemory()
 	ctx := context.Background()
@@ -43,6 +139,8 @@ func TestMemory_CreateAndGet_WhenJobStored_ThenReturnsCopy(t *testing.T) {
 }
 
 func TestMemory_Create_WhenDuplicateID_ThenReturnsError(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	store := jobstore.NewMemory()
 	ctx := context.Background()
@@ -56,18 +154,9 @@ func TestMemory_Create_WhenDuplicateID_ThenReturnsError(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestMemory_Get_WhenUnknown_ThenReturnsNotFound(t *testing.T) {
-	// Given
-	store := jobstore.NewMemory()
-
-	// When
-	_, err := store.Get(context.Background(), "missing")
-
-	// Then
-	require.ErrorIs(t, err, domain.ErrJobNotFound)
-}
-
 func TestMemory_Update_WhenJobExists_ThenStoresMetadataAndKeepsOutput(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	store := jobstore.NewMemory()
 	ctx := context.Background()
@@ -95,18 +184,9 @@ func TestMemory_Update_WhenJobExists_ThenStoresMetadataAndKeepsOutput(t *testing
 	assert.Equal(t, "hello", out.Output)
 }
 
-func TestMemory_Update_WhenUnknown_ThenReturnsNotFound(t *testing.T) {
-	// Given
-	store := jobstore.NewMemory()
-
-	// When
-	err := store.Update(context.Background(), domain.Job{ID: "missing"})
-
-	// Then
-	require.ErrorIs(t, err, domain.ErrJobNotFound)
-}
-
 func TestMemory_AppendOutputAndReadOutput_WhenReadingOffsets_ThenReturnsRemainder(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	store := jobstore.NewMemory()
 	ctx := context.Background()
@@ -128,37 +208,9 @@ func TestMemory_AppendOutputAndReadOutput_WhenReadingOffsets_ThenReturnsRemainde
 	assert.Equal(t, 11, second.Offset)
 }
 
-func TestMemory_ReadOutput_WhenOffsetBeyondEnd_ThenReturnsInvalidOffset(t *testing.T) {
-	// Given
-	store := jobstore.NewMemory()
-	ctx := context.Background()
-	require.NoError(t, store.Create(ctx, domain.Job{ID: "job-1", Operation: "echo_ok"}))
-	require.NoError(t, store.AppendOutput(ctx, "job-1", []byte("abc")))
-
-	// When
-	_, err := store.ReadOutput(ctx, "job-1", 4)
-
-	// Then
-	require.ErrorIs(t, err, domain.ErrInvalidOffset)
-}
-
-func TestMemory_ReadOutput_WhenOffsetAtEnd_ThenReturnsEmptyChunk(t *testing.T) {
-	// Given
-	store := jobstore.NewMemory()
-	ctx := context.Background()
-	require.NoError(t, store.Create(ctx, domain.Job{ID: "job-1", Operation: "echo_ok"}))
-	require.NoError(t, store.AppendOutput(ctx, "job-1", []byte("abc")))
-
-	// When
-	out, err := store.ReadOutput(ctx, "job-1", 3)
-
-	// Then
-	require.NoError(t, err)
-	assert.Empty(t, out.Output)
-	assert.Equal(t, 3, out.Offset)
-}
-
 func TestMemory_SetTruncated_WhenCalled_ThenReadOutputReportsTruncated(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	store := jobstore.NewMemory()
 	ctx := context.Background()
@@ -178,6 +230,8 @@ func TestMemory_SetTruncated_WhenCalled_ThenReadOutputReportsTruncated(t *testin
 }
 
 func TestMemory_Update_WhenPreviouslyTruncated_ThenFlagIsPreserved(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	store := jobstore.NewMemory()
 	ctx := context.Background()
@@ -198,29 +252,9 @@ func TestMemory_Update_WhenPreviouslyTruncated_ThenFlagIsPreserved(t *testing.T)
 	assert.Equal(t, domain.JobStatusSucceeded, job.Status)
 }
 
-func TestMemory_SetTruncated_WhenUnknownJob_ThenReturnsNotFound(t *testing.T) {
-	// Given
-	store := jobstore.NewMemory()
-
-	// When
-	err := store.SetTruncated(context.Background(), "missing")
-
-	// Then
-	require.ErrorIs(t, err, domain.ErrJobNotFound)
-}
-
-func TestMemory_ReadOutput_WhenUnknownJob_ThenReturnsNotFound(t *testing.T) {
-	// Given
-	store := jobstore.NewMemory()
-
-	// When
-	_, err := store.ReadOutput(context.Background(), "missing", 0)
-
-	// Then
-	require.ErrorIs(t, err, domain.ErrJobNotFound)
-}
-
 func TestMemory_Delete_WhenJobExists_ThenRemovesJobAndOutput(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	store := jobstore.NewMemory()
 	ctx := context.Background()
@@ -237,6 +271,8 @@ func TestMemory_Delete_WhenJobExists_ThenRemovesJobAndOutput(t *testing.T) {
 }
 
 func TestMemory_List_WhenJobsExist_ThenReturnsAll(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	store := jobstore.NewMemory()
 	ctx := context.Background()

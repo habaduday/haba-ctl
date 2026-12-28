@@ -7,7 +7,7 @@ package testutil
 import (
 	"context"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/domain"
 	mock "github.com/stretchr/testify/mock"
 )
 

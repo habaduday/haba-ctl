@@ -12,9 +12,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/habaduday/haba-proxy/internal/application/agentclient"
-	"github.com/habaduday/haba-proxy/internal/application/agentclient/gen"
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient/gen"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
 // cancelGrace is how long exec waits for the job to stop after asking the

@@ -17,9 +17,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/agentbin"
-	"github.com/habaduday/haba-proxy/internal/application/agentclient/gen"
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/agentbin"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient/gen"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
 // fakeRunner records the commands and uploads of a deployment and answers
@@ -31,6 +31,12 @@ type fakeRunner struct {
 	uploads   []fakeUpload
 	runFn     func(argv []string) (domain.RunResult, error)
 	uploadFn  func(u *fakeUpload) error
+
+	// blockOn, when set, is the name of the command that blocks until the
+	// context of the deployment is canceled. The start of the command is
+	// handed off on blockStarted, so that the test can cancel at that moment.
+	blockOn      string
+	blockStarted chan struct{}
 }
 
 type fakeUpload struct {
@@ -42,17 +48,28 @@ type fakeUpload struct {
 	readErr error
 }
 
-func (f *fakeRunner) Run(_ context.Context, argv []string) (domain.RunResult, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+func (f *fakeRunner) Run(ctx context.Context, argv []string) (domain.RunResult, error) {
+	joined := strings.Join(argv, " ")
 
+	f.mu.Lock()
 	f.runs = append(f.runs, argv)
+	block := f.blockOn == joined
+	f.mu.Unlock()
+
+	if block {
+		if f.blockStarted != nil {
+			f.blockStarted <- struct{}{}
+		}
+		<-ctx.Done()
+
+		return domain.RunResult{}, ctx.Err()
+	}
 
 	if f.runFn != nil {
 		return f.runFn(argv)
 	}
 
-	if out, ok := f.responses[strings.Join(argv, " ")]; ok {
+	if out, ok := f.responses[joined]; ok {
 		return domain.RunResult{Output: out}, nil
 	}
 
@@ -79,7 +96,7 @@ func (f *fakeRunner) Upload(_ context.Context, content io.Reader, size int64, de
 		return f.uploadFn(&upload)
 	}
 
-	return nil
+	return upload.readErr
 }
 
 func (f *fakeRunner) runCalls() [][]string {
@@ -94,6 +111,18 @@ func (f *fakeRunner) uploadCalls() []fakeUpload {
 	defer f.mu.Unlock()
 
 	return append([]fakeUpload(nil), f.uploads...)
+}
+
+// withoutSystemd makes the fake runner report that the server has no systemd
+// directory, the way a failing `test -d` does.
+func withoutSystemd(runner *fakeRunner) {
+	runner.runFn = func(argv []string) (domain.RunResult, error) {
+		if strings.Join(argv, " ") == "test -d /run/systemd/system" {
+			return domain.RunResult{Output: ""}, errors.New("exit 1")
+		}
+
+		return domain.RunResult{Output: runner.responses[strings.Join(argv, " ")]}, nil
+	}
 }
 
 // fakeAgent implements the agent side of the final check.
@@ -203,6 +232,8 @@ func runDeployment(t *testing.T, opts Options) (Result, *fakeRunner, *fakeAgent,
 }
 
 func TestRun_WhenServerSupported_ThenStepsRunInOrder(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	opts := Options{Server: domain.Server{Name: "srv", Token: "stored-token"}}
 
@@ -214,11 +245,7 @@ func TestRun_WhenServerSupported_ThenStepsRunInOrder(t *testing.T) {
 	assert.Empty(t, res.Token, "an existing token is kept and not reported as new")
 	assert.Equal(t, "stored-token", agentTokenUploaded(t, runner.uploadCalls()))
 
-	runs := runner.runCalls()
-	names := make([]string, len(runs))
-	for i, argv := range runs {
-		names[i] = strings.Join(argv, " ")
-	}
+	names := runNames(runner)
 	assert.Contains(t, names, "uname -s")
 	assert.Contains(t, names, "test -d /run/systemd/system")
 	assert.Contains(t, names, "uname -m")
@@ -234,71 +261,79 @@ func TestRun_WhenServerSupported_ThenStepsRunInOrder(t *testing.T) {
 	assert.Equal(t, 1, agent.starts)
 }
 
-func TestRun_WhenServerNotLinux_ThenNothingInstalled(t *testing.T) {
-	// Given
-	runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
-	runner.responses["uname -s"] = "Darwin\n"
-	agent := newFakeAgent()
+func TestRun_RejectsUnsupportedServers(t *testing.T) {
+	t.Parallel()
 
-	// When
-	_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{})
+	t.Run("when_the_server_is_not_linux_then_nothing_is_installed", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "Darwin")
-	assert.Empty(t, runner.uploadCalls(), "nothing must be installed on an unsupported server")
-	assert.NotContains(t, runNames(runner), "systemctl restart habapa")
+		// Given
+		runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
+		runner.responses["uname -s"] = "Darwin\n"
+		agent := newFakeAgent()
+
+		// When
+		_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "Darwin")
+		assert.Empty(t, runner.uploadCalls(), "nothing must be installed on an unsupported server")
+		assert.NotContains(t, runNames(runner), "systemctl restart habapa")
+	})
+
+	t.Run("when_the_server_has_no_systemd_then_nothing_is_installed", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
+		withoutSystemd(runner)
+		agent := newFakeAgent()
+
+		// When
+		_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "systemd")
+		assert.Empty(t, runner.uploadCalls())
+	})
+
+	t.Run("when_the_architecture_is_unsupported_then_nothing_is_installed", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		runner := &fakeRunner{responses: supportedServerResponses("armv7l")}
+		agent := newFakeAgent()
+
+		// When
+		_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "armv7l")
+		assert.Empty(t, runner.uploadCalls())
+	})
 }
 
-func TestRun_WhenServerHasNoSystemd_ThenNothingInstalled(t *testing.T) {
-	// Given
-	runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
-	runner.responses["test -d /run/systemd/system"] = ""
-	runner.runFn = func(argv []string) (domain.RunResult, error) {
-		if strings.Join(argv, " ") == "test -d /run/systemd/system" {
-			return domain.RunResult{Output: ""}, errors.New("exit 1")
-		}
+func TestRun_UploadsTheMatchingEmbeddedBinary(t *testing.T) {
+	t.Parallel()
 
-		return domain.RunResult{Output: runner.responses[strings.Join(argv, " ")]}, nil
-	}
-	agent := newFakeAgent()
-
-	// When
-	_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{})
-
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "systemd")
-	assert.Empty(t, runner.uploadCalls())
-}
-
-func TestRun_WhenArchitectureUnsupported_ThenNothingInstalled(t *testing.T) {
-	// Given
-	runner := &fakeRunner{responses: supportedServerResponses("armv7l")}
-	agent := newFakeAgent()
-
-	// When
-	_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{})
-
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "armv7l")
-	assert.Empty(t, runner.uploadCalls())
-}
-
-func TestRun_WhenServerIsAmd64OrArm64_ThenMatchingEmbeddedBinaryUploaded(t *testing.T) {
-	// Given
-	cases := []struct {
+	tests := []struct {
+		name    string
 		machine string
 		goArch  string
 	}{
-		{"x86_64", "amd64"},
-		{"aarch64", "arm64"},
+		{name: "when_the_server_is_x86_64_then_the_amd64_binary_is_uploaded", machine: "x86_64", goArch: "amd64"},
+		{name: "when_the_server_is_aarch64_then_the_arm64_binary_is_uploaded", machine: "aarch64", goArch: "arm64"},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.machine, func(t *testing.T) {
-			runner := &fakeRunner{responses: supportedServerResponses(tc.machine)}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Given
+			runner := &fakeRunner{responses: supportedServerResponses(tt.machine)}
 			agent := newFakeAgent()
 
 			// When
@@ -307,7 +342,7 @@ func TestRun_WhenServerIsAmd64OrArm64_ThenMatchingEmbeddedBinaryUploaded(t *test
 			// Then
 			require.NoError(t, err)
 			upload := uploadedTo(t, runner.uploadCalls(), binaryPath)
-			fixture, fixtureErr := fakeBinaries()(tc.goArch)
+			fixture, fixtureErr := fakeBinaries()(tt.goArch)
 			require.NoError(t, fixtureErr)
 			want, gunzipErr := gunzip(t, fixture.Data)
 			require.NoError(t, gunzipErr)
@@ -319,79 +354,152 @@ func TestRun_WhenServerIsAmd64OrArm64_ThenMatchingEmbeddedBinaryUploaded(t *test
 	}
 }
 
-func TestRun_WhenCustomBinary_ThenFileUploadedWithoutArchCheck(t *testing.T) {
-	// Given a server of an unsupported architecture and an override binary
-	runner := &fakeRunner{responses: supportedServerResponses("mips")}
-	agent := newFakeAgent()
-	path := filepath.Join(t.TempDir(), "habapa-custom")
-	content := []byte("custom agent binary")
-	require.NoError(t, os.WriteFile(path, content, 0o755))
+func TestRun_UploadsTheCustomBinary(t *testing.T) {
+	t.Parallel()
 
-	// When
-	_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{CustomBinary: path})
+	t.Run("when_the_custom_binary_is_a_plain_file_then_it_is_uploaded_without_an_architecture_check", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
-	upload := uploadedTo(t, runner.uploadCalls(), binaryPath)
-	assert.Equal(t, content, upload.content)
-	assert.Equal(t, int64(len(content)), upload.size)
-	assert.NotContains(t, runNames(runner), "uname -m", "the architecture check must be skipped")
+		// Given a server of an unsupported architecture and an override binary
+		runner := &fakeRunner{responses: supportedServerResponses("mips")}
+		agent := newFakeAgent()
+		path := filepath.Join(t.TempDir(), "habapa-custom")
+		content := []byte("custom agent binary")
+		require.NoError(t, os.WriteFile(path, content, 0o755))
+
+		// When
+		_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{CustomBinary: path})
+
+		// Then
+		require.NoError(t, err)
+		upload := uploadedTo(t, runner.uploadCalls(), binaryPath)
+		assert.Equal(t, content, upload.content)
+		assert.Equal(t, int64(len(content)), upload.size)
+		assert.NotContains(t, runNames(runner), "uname -m", "the architecture check must be skipped")
+	})
+
+	t.Run("when_the_custom_binary_is_gzip_then_it_is_rejected_and_nothing_is_installed", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
+		agent := newFakeAgent()
+		path := filepath.Join(t.TempDir(), "habapa.gz")
+		require.NoError(t, os.WriteFile(path, gzipContent([]byte("agent")), 0o644))
+
+		// When
+		_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{CustomBinary: path})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "uncompressed")
+		assert.Empty(t, runner.uploadCalls())
+	})
 }
 
-func TestRun_WhenCustomBinaryIsGzip_ThenRejectedAndNothingInstalled(t *testing.T) {
-	// Given
-	runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
-	agent := newFakeAgent()
-	path := filepath.Join(t.TempDir(), "habapa.gz")
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	_, _ = gz.Write([]byte("agent"))
-	_ = gz.Close()
-	require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o644))
+func TestRun_ManagesTheAgentToken(t *testing.T) {
+	t.Parallel()
 
-	// When
-	_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{CustomBinary: path})
+	t.Run("when_the_server_has_no_token_then_a_new_token_is_generated_and_uploaded", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "uncompressed")
-	assert.Empty(t, runner.uploadCalls())
+		// Given
+		opts := Options{Server: domain.Server{Name: "srv"}}
+
+		// When
+		res, runner, _, err := runDeployment(t, opts)
+
+		// Then
+		require.NoError(t, err)
+		require.NotEmpty(t, res.Token, "a first deployment generates a token")
+		assert.Equal(t, res.Token, agentTokenUploaded(t, runner.uploadCalls()))
+	})
+
+	t.Run("when_the_server_has_a_token_then_it_is_kept_and_reused", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		opts := Options{Server: domain.Server{Name: "srv", Token: "kept-token"}}
+
+		// When
+		res, runner, _, err := runDeployment(t, opts)
+
+		// Then
+		require.NoError(t, err)
+		assert.Empty(t, res.Token)
+		assert.Equal(t, "kept-token", agentTokenUploaded(t, runner.uploadCalls()))
+	})
 }
 
-func TestRun_WhenEmbeddedBinary_ThenStreamEqualsDecompressedContent(t *testing.T) {
-	// Given
-	opts := Options{Server: domain.Server{Name: "srv"}}
-	res, runner, _, err := runDeployment(t, opts)
-	require.NoError(t, err)
-	assert.NotEmpty(t, res.Token)
+func TestRun_WritesTheDeploymentFiles(t *testing.T) {
+	t.Parallel()
 
-	// The runner received the decompressed stream.
-	upload := uploadedTo(t, runner.uploadCalls(), binaryPath)
+	t.Run("when_the_embedded_binary_is_uploaded_then_the_stream_is_the_decompressed_content", func(t *testing.T) {
+		t.Parallel()
 
-	fixture, fixtureErr := fakeBinaries()("amd64")
-	require.NoError(t, fixtureErr)
-	want, gunzipErr := gunzip(t, fixture.Data)
-	require.NoError(t, gunzipErr)
+		// Given
+		opts := Options{Server: domain.Server{Name: "srv"}}
 
-	// Then
-	assert.Equal(t, want, upload.content)
-	assert.Equal(t, fixture.Size, int64(len(upload.content)))
+		// When
+		res, runner, _, err := runDeployment(t, opts)
+
+		// Then
+		require.NoError(t, err)
+		assert.NotEmpty(t, res.Token)
+
+		// The runner received the decompressed stream.
+		upload := uploadedTo(t, runner.uploadCalls(), binaryPath)
+		fixture, fixtureErr := fakeBinaries()("amd64")
+		require.NoError(t, fixtureErr)
+		want, gunzipErr := gunzip(t, fixture.Data)
+		require.NoError(t, gunzipErr)
+		assert.Equal(t, want, upload.content)
+		assert.Equal(t, fixture.Size, int64(len(upload.content)))
+	})
+
+	t.Run("when_the_env_file_is_written_then_it_has_the_listen_address_token_mode_0600_and_owner", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		opts := Options{Server: domain.Server{Name: "srv", Token: "t0k3n"}}
+
+		// When
+		_, runner, _, err := runDeployment(t, opts)
+
+		// Then
+		require.NoError(t, err)
+		env := uploadedTo(t, runner.uploadCalls(), envPath)
+		assert.Equal(t, "HABAPA_LISTEN_ADDR=127.0.0.1:7700\nHABAPA_API_TOKEN=t0k3n\n", string(env.content))
+		assert.Equal(t, os.FileMode(0o600), env.mode)
+		assert.Equal(t, "root:root", env.owner)
+	})
+
+	t.Run("when_the_unit_file_is_written_then_its_text_is_unit_text_with_mode_0644", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		opts := Options{Server: domain.Server{Name: "srv", Token: "t0k3n"}}
+
+		// When
+		_, runner, _, err := runDeployment(t, opts)
+
+		// Then
+		require.NoError(t, err)
+		unit := uploadedTo(t, runner.uploadCalls(), unitPath)
+		assert.Equal(t, UnitText, string(unit.content))
+		assert.Equal(t, os.FileMode(0o644), unit.mode)
+	})
 }
 
 func TestRun_WhenEmbeddedStreamTruncated_ThenUploadFails(t *testing.T) {
+	t.Parallel()
+
 	// Given a compressed binary that ends early
 	fixture, fixtureErr := fakeBinaries()("amd64")
 	require.NoError(t, fixtureErr)
 	truncated := fixture.Data[:len(fixture.Data)/2]
 
 	runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
-	runner.uploadFn = func(u *fakeUpload) error {
-		if u.readErr != nil {
-			return fmt.Errorf("the upload failed: %w", u.readErr)
-		}
-
-		return nil
-	}
 	agent := newFakeAgent()
 
 	// When
@@ -407,78 +515,21 @@ func TestRun_WhenEmbeddedStreamTruncated_ThenUploadFails(t *testing.T) {
 	assert.NotContains(t, runNames(runner), "systemctl restart habapa", "a broken upload must stop the deployment")
 }
 
-func TestRun_WhenFirstDeployment_ThenTokenGenerated(t *testing.T) {
-	// Given
-	opts := Options{Server: domain.Server{Name: "srv"}}
-
-	// When
-	res, runner, _, err := runDeployment(t, opts)
-
-	// Then
-	require.NoError(t, err)
-	require.NotEmpty(t, res.Token, "a first deployment generates a token")
-	assert.Equal(t, res.Token, agentTokenUploaded(t, runner.uploadCalls()))
-}
-
-func TestRun_WhenRepeatedDeployment_ThenTokenKept(t *testing.T) {
-	// Given
-	opts := Options{Server: domain.Server{Name: "srv", Token: "kept-token"}}
-
-	// When
-	res, runner, _, err := runDeployment(t, opts)
-
-	// Then
-	require.NoError(t, err)
-	assert.Empty(t, res.Token)
-	assert.Equal(t, "kept-token", agentTokenUploaded(t, runner.uploadCalls()))
-}
-
-func TestRun_WhenEnvFileWritten_ThenContentModeAndOwner(t *testing.T) {
-	// Given
-	opts := Options{Server: domain.Server{Name: "srv", Token: "t0k3n"}}
-
-	// When
-	_, runner, _, err := runDeployment(t, opts)
-
-	// Then
-	require.NoError(t, err)
-	env := uploadedTo(t, runner.uploadCalls(), envPath)
-	assert.Equal(t, "HABAPA_LISTEN_ADDR=127.0.0.1:7700\nHABAPA_API_TOKEN=t0k3n\n", string(env.content))
-	assert.Equal(t, os.FileMode(0o600), env.mode)
-	assert.Equal(t, "root:root", env.owner)
-}
-
-func TestRun_WhenUnitWritten_ThenTextFromDesign(t *testing.T) {
-	// Given
-	opts := Options{Server: domain.Server{Name: "srv", Token: "t0k3n"}}
-
-	// When
-	_, runner, _, err := runDeployment(t, opts)
-
-	// Then
-	require.NoError(t, err)
-	unit := uploadedTo(t, runner.uploadCalls(), unitPath)
-	assert.Equal(t, UnitText, string(unit.content))
-	assert.Equal(t, os.FileMode(0o644), unit.mode)
-}
-
 func TestRun_WhenInterruptedDuringStep_ThenLaterStepsDoNotRun(t *testing.T) {
-	// Given
-	runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
-	ctx, cancel := context.WithCancel(context.Background())
-	runner.runFn = func(argv []string) (domain.RunResult, error) {
-		if strings.Join(argv, " ") == "uname -s" {
-			<-ctx.Done()
+	t.Parallel()
 
-			return domain.RunResult{}, ctx.Err()
-		}
-
-		return domain.RunResult{Output: runner.responses[strings.Join(argv, " ")]}, nil
+	// Given a command that blocks until the deployment is interrupted
+	runner := &fakeRunner{
+		responses:    supportedServerResponses("x86_64"),
+		blockOn:      "uname -s",
+		blockStarted: make(chan struct{}, 1),
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	agent := newFakeAgent()
 
 	go func() {
-		time.Sleep(50 * time.Millisecond)
+		<-runner.blockStarted
 		cancel()
 	}()
 
@@ -493,61 +544,71 @@ func TestRun_WhenInterruptedDuringStep_ThenLaterStepsDoNotRun(t *testing.T) {
 	assert.NotContains(t, runNames(runner), "systemctl restart habapa")
 }
 
-func TestRun_WhenAgentNeverAnswers_ThenDeploymentFails(t *testing.T) {
-	// Given
-	opts := Options{
-		Server:    domain.Server{Name: "srv"},
-		BinaryFor: fakeBinaries(),
-		AgentWait: 300 * time.Millisecond,
-	}
-	runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
-	agent := newFakeAgent()
-	agent.mu.Lock()
-	agent.startErr = errors.New("connection refused")
-	agent.mu.Unlock()
+func TestRun_FailsWhenTheFinalCheckFails(t *testing.T) {
+	t.Parallel()
 
-	// When
-	start := time.Now()
-	_, err := Run(context.Background(), runner, alwaysAgent(agent), opts)
+	t.Run("when_the_agent_never_answers_then_the_deployment_fails_after_the_wait", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "did not answer")
-	assert.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond, "the check must wait for the agent")
-}
+		// Given
+		opts := Options{
+			Server:    domain.Server{Name: "srv"},
+			BinaryFor: fakeBinaries(),
+			AgentWait: 300 * time.Millisecond,
+		}
+		runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
+		agent := newFakeAgent()
+		agent.mu.Lock()
+		agent.startErr = errors.New("connection refused")
+		agent.mu.Unlock()
 
-func TestRun_WhenCheckJobFails_ThenDeploymentFails(t *testing.T) {
-	// Given
-	runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
-	agent := newFakeAgent()
-	agent.mu.Lock()
-	agent.job = &gen.Job{ID: "job-1", Status: gen.JobStatusFailed}
-	agent.output = "boom\n"
-	agent.mu.Unlock()
+		// When
+		start := time.Now()
+		_, err := Run(context.Background(), runner, alwaysAgent(agent), opts)
 
-	// When
-	_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{BinaryFor: fakeBinaries()})
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "did not answer")
+		assert.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond, "the check must wait for the agent")
+	})
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "did not succeed")
-	assert.ErrorContains(t, err, "boom")
-}
+	t.Run("when_the_check_job_fails_then_the_deployment_fails", func(t *testing.T) {
+		t.Parallel()
 
-func TestRun_WhenCheckOutputIsNotOK_ThenDeploymentFails(t *testing.T) {
-	// Given
-	runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
-	agent := newFakeAgent()
-	agent.mu.Lock()
-	agent.output = "NOPE\n"
-	agent.mu.Unlock()
+		// Given
+		runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
+		agent := newFakeAgent()
+		agent.mu.Lock()
+		agent.job = &gen.Job{ID: "job-1", Status: gen.JobStatusFailed}
+		agent.output = "boom\n"
+		agent.mu.Unlock()
 
-	// When
-	_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{BinaryFor: fakeBinaries()})
+		// When
+		_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{BinaryFor: fakeBinaries()})
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "OK")
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "did not succeed")
+		assert.ErrorContains(t, err, "boom")
+	})
+
+	t.Run("when_the_check_output_is_not_ok_then_the_deployment_fails", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		runner := &fakeRunner{responses: supportedServerResponses("x86_64")}
+		agent := newFakeAgent()
+		agent.mu.Lock()
+		agent.output = "NOPE\n"
+		agent.mu.Unlock()
+
+		// When
+		_, err := Run(context.Background(), runner, alwaysAgent(agent), Options{BinaryFor: fakeBinaries()})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "OK")
+	})
 }
 
 // runNames joins the recorded commands for assertions.

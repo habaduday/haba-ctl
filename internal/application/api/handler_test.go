@@ -12,11 +12,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
-	"github.com/habaduday/haba-proxy/internal/application/api"
-	"github.com/habaduday/haba-proxy/internal/application/api/gen"
-	"github.com/habaduday/haba-proxy/internal/domain"
-	domaintest "github.com/habaduday/haba-proxy/internal/domain/testutil"
+	"github.com/habaduday/haba-ctl/internal/application/api"
+	"github.com/habaduday/haba-ctl/internal/application/api/gen"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	domaintest "github.com/habaduday/haba-ctl/internal/domain/testutil"
 )
+
+// secretToken is the API token the api tests configure.
+const secretToken = "secret-token"
 
 func newHandlerWithMockService(t *testing.T) (*api.Handler, *domaintest.MockJobService) {
 	t.Helper()
@@ -40,7 +43,20 @@ func sampleJob() domain.Job {
 	}
 }
 
+// queuedJob returns a queued job record, as the service reports it right
+// after Start.
+func queuedJob() domain.Job {
+	return domain.Job{
+		ID:        "job-1",
+		Operation: domain.EchoOkOperation,
+		Status:    domain.JobStatusQueued,
+		CreatedAt: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC),
+	}
+}
+
 func TestHandler_GetInfo_WhenCalled_ThenReportsAgentAndOperations(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	h, svc := newHandlerWithMockService(t)
 	svc.EXPECT().Operations().Return([]string{domain.EchoOkOperation})
@@ -61,15 +77,11 @@ func TestHandler_GetInfo_WhenCalled_ThenReportsAgentAndOperations(t *testing.T) 
 }
 
 func TestHandler_StartEchoOk_WhenCalled_ThenReturnsQueuedJob(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	h, svc := newHandlerWithMockService(t)
-	created := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	svc.EXPECT().Start(context.Background(), domain.EchoOkOperation).Return(domain.Job{
-		ID:        "job-1",
-		Operation: domain.EchoOkOperation,
-		Status:    domain.JobStatusQueued,
-		CreatedAt: created,
-	}, nil)
+	svc.EXPECT().Start(context.Background(), domain.EchoOkOperation).Return(queuedJob(), nil)
 
 	// When
 	res, err := h.StartEchoOk(context.Background(), &gen.EchoOkRequest{})
@@ -87,80 +99,98 @@ func TestHandler_StartEchoOk_WhenCalled_ThenReturnsQueuedJob(t *testing.T) {
 	assert.False(t, job.Error.IsSet())
 }
 
-func TestHandler_GetJob_WhenJobExists_ThenReturnsRecord(t *testing.T) {
-	// Given
-	h, svc := newHandlerWithMockService(t)
-	svc.EXPECT().Get(context.Background(), "job-1").Return(sampleJob(), nil)
+func TestHandler_GetJob_LooksUpJobRecord(t *testing.T) {
+	t.Parallel()
 
-	// When
-	res, err := h.GetJob(context.Background(), gen.GetJobParams{ID: "job-1"})
+	t.Run("when_the_job_exists_then_its_record_is_returned", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
-	job, ok := res.(*gen.Job)
-	require.True(t, ok)
-	assert.Equal(t, gen.JobStatusSucceeded, job.Status)
-	require.True(t, job.StartedAt.IsSet())
-	require.True(t, job.FinishedAt.IsSet())
-	exitCode, ok := job.ExitCode.Get()
-	require.True(t, ok)
-	assert.Equal(t, 0, exitCode)
-}
+		// Given
+		h, svc := newHandlerWithMockService(t)
+		svc.EXPECT().Get(context.Background(), "job-1").Return(sampleJob(), nil)
 
-func TestHandler_GetJob_WhenNotFound_ThenReturnsNotFoundError(t *testing.T) {
-	// Given
-	h, svc := newHandlerWithMockService(t)
-	svc.EXPECT().Get(context.Background(), "missing").Return(domain.Job{}, domain.ErrJobNotFound)
+		// When
+		res, err := h.GetJob(context.Background(), gen.GetJobParams{ID: "job-1"})
 
-	// When
-	_, err := h.GetJob(context.Background(), gen.GetJobParams{ID: "missing"})
-
-	// Then
-	require.ErrorIs(t, err, domain.ErrJobNotFound)
-}
-
-func TestHandler_GetJobOutput_WhenOffsetSet_ThenPassesOffset(t *testing.T) {
-	// Given
-	h, svc := newHandlerWithMockService(t)
-	svc.EXPECT().ReadOutput(context.Background(), "job-1", 5).Return(domain.JobOutput{
-		Output:    "OK",
-		Offset:    7,
-		Truncated: true,
-	}, nil)
-
-	// When
-	res, err := h.GetJobOutput(context.Background(), gen.GetJobOutputParams{
-		ID:     "job-1",
-		Offset: gen.NewOptInt(5),
+		// Then
+		require.NoError(t, err)
+		job, ok := res.(*gen.Job)
+		require.True(t, ok)
+		assert.Equal(t, gen.JobStatusSucceeded, job.Status)
+		require.True(t, job.StartedAt.IsSet())
+		require.True(t, job.FinishedAt.IsSet())
+		exitCode, ok := job.ExitCode.Get()
+		require.True(t, ok)
+		assert.Equal(t, 0, exitCode)
 	})
 
-	// Then
-	require.NoError(t, err)
-	out, ok := res.(*gen.JobOutput)
-	require.True(t, ok)
-	assert.Equal(t, "OK", out.Output)
-	assert.Equal(t, 7, out.Offset)
-	truncated, ok := out.Truncated.Get()
-	require.True(t, ok)
-	assert.True(t, truncated)
+	t.Run("when_the_job_is_not_found_then_the_not_found_error_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		h, svc := newHandlerWithMockService(t)
+		svc.EXPECT().Get(context.Background(), "missing").Return(domain.Job{}, domain.ErrJobNotFound)
+
+		// When
+		_, err := h.GetJob(context.Background(), gen.GetJobParams{ID: "missing"})
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrJobNotFound)
+	})
 }
 
-func TestHandler_GetJobOutput_WhenOffsetUnset_ThenReadsFromZero(t *testing.T) {
-	// Given
-	h, svc := newHandlerWithMockService(t)
-	svc.EXPECT().ReadOutput(context.Background(), "job-1", 0).Return(domain.JobOutput{
-		Output: "OK\n",
-		Offset: 3,
-	}, nil)
+func TestHandler_GetJobOutput_ReadsOutputFromService(t *testing.T) {
+	t.Parallel()
 
-	// When
-	_, err := h.GetJobOutput(context.Background(), gen.GetJobOutputParams{ID: "job-1"})
+	t.Run("when_the_offset_is_set_then_it_is_passed_to_the_service", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
+		// Given
+		h, svc := newHandlerWithMockService(t)
+		svc.EXPECT().ReadOutput(context.Background(), "job-1", 5).Return(domain.JobOutput{
+			Output:    "OK",
+			Offset:    7,
+			Truncated: true,
+		}, nil)
+
+		// When
+		res, err := h.GetJobOutput(context.Background(), gen.GetJobOutputParams{
+			ID:     "job-1",
+			Offset: gen.NewOptInt(5),
+		})
+
+		// Then
+		require.NoError(t, err)
+		out, ok := res.(*gen.JobOutput)
+		require.True(t, ok)
+		assert.Equal(t, "OK", out.Output)
+		assert.Equal(t, 7, out.Offset)
+		truncated, ok := out.Truncated.Get()
+		require.True(t, ok)
+		assert.True(t, truncated)
+	})
+
+	t.Run("when_the_offset_is_unset_then_the_output_is_read_from_zero", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		h, svc := newHandlerWithMockService(t)
+		svc.EXPECT().ReadOutput(context.Background(), "job-1", 0).Return(domain.JobOutput{
+			Output: "OK\n",
+			Offset: 3,
+		}, nil)
+
+		// When
+		_, err := h.GetJobOutput(context.Background(), gen.GetJobOutputParams{ID: "job-1"})
+
+		// Then
+		require.NoError(t, err)
+	})
 }
 
 func TestHandler_CancelJob_WhenJobCanceled_ThenReturnsCanceledJob(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	h, svc := newHandlerWithMockService(t)
 	now := time.Now()
@@ -182,7 +212,9 @@ func TestHandler_CancelJob_WhenJobCanceled_ThenReturnsCanceledJob(t *testing.T) 
 	assert.Equal(t, gen.JobStatusCanceled, job.Status)
 }
 
-func TestHandler_NewError_WhenDomainError_ThenMapsStatus(t *testing.T) {
+func TestHandler_NewError_MapsDomainErrorsToHttpStatuses(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	h := api.NewHandler(zap.NewNop(), nil)
 
@@ -192,17 +224,54 @@ func TestHandler_NewError_WhenDomainError_ThenMapsStatus(t *testing.T) {
 		wantStatus int
 		wantMsg    string
 	}{
-		{"not found", fmt.Errorf("wrapped: %w", domain.ErrJobNotFound), http.StatusNotFound, "job not found"},
-		{"operation not found", domain.ErrOperationNotFound, http.StatusNotFound, "operation not found"},
-		{"already finished", domain.ErrJobFinished, http.StatusConflict, "job already finished"},
-		{"invalid offset", domain.ErrInvalidOffset, http.StatusUnprocessableEntity, "invalid offset"},
-		{"runner shut down", domain.ErrRunnerShutdown, http.StatusServiceUnavailable, "agent is shutting down"},
-		{"unauthorized", domain.ErrUnauthorized, http.StatusUnauthorized, "unauthorized"},
-		{"unknown", errors.New("db connection refused"), http.StatusInternalServerError, "internal server error"},
+		{
+			name:       "when_the_error_is_a_wrapped_job_not_found_then_404_is_returned",
+			err:        fmt.Errorf("wrapped: %w", domain.ErrJobNotFound),
+			wantStatus: http.StatusNotFound,
+			wantMsg:    "job not found",
+		},
+		{
+			name:       "when_the_error_is_operation_not_found_then_404_is_returned",
+			err:        domain.ErrOperationNotFound,
+			wantStatus: http.StatusNotFound,
+			wantMsg:    "operation not found",
+		},
+		{
+			name:       "when_the_error_is_job_already_finished_then_409_is_returned",
+			err:        domain.ErrJobFinished,
+			wantStatus: http.StatusConflict,
+			wantMsg:    "job already finished",
+		},
+		{
+			name:       "when_the_error_is_invalid_offset_then_422_is_returned",
+			err:        domain.ErrInvalidOffset,
+			wantStatus: http.StatusUnprocessableEntity,
+			wantMsg:    "invalid offset",
+		},
+		{
+			name:       "when_the_error_is_runner_shutdown_then_503_is_returned",
+			err:        domain.ErrRunnerShutdown,
+			wantStatus: http.StatusServiceUnavailable,
+			wantMsg:    "agent is shutting down",
+		},
+		{
+			name:       "when_the_error_is_unauthorized_then_401_is_returned",
+			err:        domain.ErrUnauthorized,
+			wantStatus: http.StatusUnauthorized,
+			wantMsg:    "unauthorized",
+		},
+		{
+			name:       "when_the_error_is_unknown_then_500_is_returned_with_a_generic_message",
+			err:        errors.New("db connection refused"),
+			wantStatus: http.StatusInternalServerError,
+			wantMsg:    "internal server error",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
 			// When
 			resp := h.NewError(context.Background(), tt.err)
 
@@ -216,6 +285,8 @@ func TestHandler_NewError_WhenDomainError_ThenMapsStatus(t *testing.T) {
 }
 
 func TestHandler_NewError_WhenNil_ThenReturnsNil(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	h := api.NewHandler(zap.NewNop(), nil)
 

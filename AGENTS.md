@@ -16,7 +16,7 @@ This file provides guidance to agents when working with code in this repository.
 ### Build
 - `go build ./...` - Build all packages
 - `go build -o bin/app ./cmd/habapm` - Build specific application
-- `go install ./cmd/siteapi` - Install application to $GOPATH/bin
+- `go install ./cmd/habapm` - Install application to $GOPATH/bin
 - `go mod tidy` - Clean up module dependencies
 - `go mod download` - Download module dependencies
 
@@ -126,43 +126,125 @@ func processFile(filename string) error {
 - Avoid logging sensitive information
 
 ### Testing Conventions
-- Table-driven tests for multiple test cases
+- Name test functions after what they test:
+    - `TestType_Method_description` for type methods
+    - `TestMethod_description` for package-level functions
+- Group logically close test cases that share setup/teardown steps into one test function
+  with `t.Run("when_condition_then_expectation", ...)` subtests. `t.Run` does not imply a table:
+  a few separate `t.Run` calls are fine
+- Use a table only for plain cases that map an input to an expected outcome. Needing fields such as `wantErr`
+  or `assertFn` is a code smell: write those cases as separate `t.Run` subtests instead
+- Keep test code plain, without `if`/`switch`
+- Give a test case with its own distinct flow its own function named `Test(Type_)Method_WhenCondition_ThenExpectation`
 - Use Given-When-Then formula:
     - Given: Setup/preconditions
     - When: Action being tested
     - Then: Expected outcome
-- Use the following naming conventions for tests:
-    - func TestFff (t *testing.T) for functions
-    - func TestTtt_Mmm (t *testing.T) for type methods
-    - add `_WhenXxx_ThenYxx` suffix to describe action and expected outcome
-- Use test helpers for common setup/teardown
+- Call `t.Parallel()` in every test function and subtest. E2e tests, tests that use `t.Setenv` / `t.Chdir`,
+  tests that mutate package-level state, and tests that bind a port chosen in advance are the exceptions;
+  each one has a comment explaining why
+- Use test helpers for common setup/teardown and call `t.Helper()` first thing in every helper,
+  so failures are reported at the calling test
 - Test both success and error cases
 - Use github.com/stretchr/testify/assert for assertions
 - Use github.com/stretchr/testify/require for assertions that should stop test execution
 - Mock external dependencies with testify/mock
 
 ```go
-func TestCalculateTotal_WhenValidNumbersThenExpectedTotal(t *testing.T) {
-	// Given
+// Logically close cases that share the setup are grouped into one function.
+// Each case is a plain t.Run subtest: a table would need wantErr or assertFn fields here.
+func TestExecutor_Start_ReportsHowTheCommandEnded(t *testing.T) {
+	t.Parallel()
+
+	t.Run("when_command_succeeds_then_output_and_zero_exit_code_are_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		executor := command.New(command.Options{})
+
+		// When
+		output, exitCode, err := runCommand(t, executor, "echo", "OK")
+
+		// Then
+		require.NoError(t, err)
+		require.NotNil(t, exitCode)
+		assert.Equal(t, 0, *exitCode)
+		assert.Equal(t, "OK\n", output)
+	})
+
+	t.Run("when_command_is_killed_by_signal_then_abnormal_termination_is_reported", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		executor := command.New(command.Options{})
+
+		// When
+		output, exitCode, err := runCommand(t, executor, "sh", "-c", "echo before; kill -TERM $$")
+
+		// Then
+		require.ErrorIs(t, err, command.ErrAbnormalTermination)
+		require.NotNil(t, exitCode)
+		assert.Negative(t, *exitCode)
+		assert.Contains(t, output, "before")
+	})
+}
+
+// A table fits only plain input -> expected outcome cases, without wantErr or assertFn fields.
+func TestCalculateTotal_SumsNumbers(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name     string
 		input    []int
 		expected int
 	}{
-		{"empty slice", []int{}, 0},
-		{"single item", []int{5}, 5},
-		{"multiple items", []int{1, 2, 3}, 6},
+		{"when_input_is_empty_then_total_is_zero", []int{}, 0},
+		{"when_input_has_single_number_then_total_is_that_number", []int{5}, 5},
+		{"when_input_has_several_numbers_then_total_is_their_sum", []int{1, 2, 3}, 6},
 	}
-	
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
 			// When
 			result := CalculateTotal(tt.input)
-			
+
 			// Then
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+// A test case with its own distinct flow gets its own function.
+func TestExecutor_Start_WhenProgramIsMissing_ThenErrorNamesProgram(t *testing.T) {
+	t.Parallel()
+
+	// Given
+	executor := command.New(command.Options{})
+
+	// When
+	_, err := executor.Start(context.Background(), "missing-program")
+
+	// Then
+	require.ErrorContains(t, err, "missing-program")
+}
+
+// Helpers call t.Helper() first thing, so failures are reported at the calling test.
+// runCommand is the setup the cases share: it starts the command and waits until it ends.
+func runCommand(t *testing.T, executor *command.Executor, argv ...string) (string, *int, error) {
+	t.Helper()
+
+	execution, err := executor.Start(context.Background(), argv...)
+	require.NoError(t, err)
+
+	output, err := io.ReadAll(execution)
+	require.NoError(t, err)
+
+	exitCode, waitErr := execution.Wait()
+	require.NoError(t, execution.Close())
+
+	return string(output), exitCode, waitErr
 }
 ```
 
@@ -177,8 +259,8 @@ func TestCalculateTotal_WhenValidNumbersThenExpectedTotal(t *testing.T) {
 - Write meaningful Godoc comments
 
 ## Package Organization
-- `cmd/habapm/` - Manager entry point: runs the command tree that `internal/application/cli` builds and prints the command errors
-- `cmd/habapa/` - Proxy agent entry point: configuration, server, graceful shutdown
+- `cmd/habapm/` - habapm (process manager) entry point: runs the command tree that `internal/application/cli` builds and prints the command errors
+- `cmd/habapa/` - habapa (process agent) entry point: configuration, server, graceful shutdown
 - `internal/` - Private application code
 - `internal/domain/` - Domain models, errors, services, repository interfaces, job runner, operations catalog, server entry model
 - `internal/application/api/` - ogen-generated HTTP layer, handlers, security handler, and router

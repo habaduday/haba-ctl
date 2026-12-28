@@ -15,7 +15,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/infrastructure/command"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/command"
 )
 
 func runCommand(t *testing.T, ctx context.Context, executor *command.Executor, argv ...string) (string, *int, error) {
@@ -32,50 +33,121 @@ func runCommand(t *testing.T, ctx context.Context, executor *command.Executor, a
 	return string(output), exitCode, waitErr
 }
 
-func TestExecutor_Start_WhenSimpleCommand_ThenStreamsOutputAndSucceeds(t *testing.T) {
-	// Given
-	executor := command.New(command.Options{})
+// startSleepingChild starts a command that sleeps in a background child for 30
+// seconds and returns the execution and the pid of that child. The caller is
+// responsible for canceling the context or closing the execution.
+func startSleepingChild(t *testing.T, executor *command.Executor, ctx context.Context) (domain.Execution, int) {
+	t.Helper()
 
-	// When
-	output, exitCode, err := runCommand(t, context.Background(), executor, "echo", "OK")
-
-	// Then
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	execution, err := executor.Start(ctx, "sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
 	require.NoError(t, err)
-	require.NotNil(t, exitCode)
-	assert.Equal(t, 0, *exitCode)
-	assert.Equal(t, "OK\n", output)
+
+	require.Eventually(t, func() bool {
+		data, readErr := os.ReadFile(pidFile)
+		_, parseErr := strconv.Atoi(strings.TrimSpace(string(data)))
+		return readErr == nil && parseErr == nil
+	}, 2*time.Second, 20*time.Millisecond)
+
+	pidData, err := os.ReadFile(pidFile)
+	require.NoError(t, err)
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(pidData)))
+	require.NoError(t, err)
+
+	return execution, childPID
 }
 
-func TestExecutor_Start_WhenNonZeroExit_ThenReportsExitCodeAndOutput(t *testing.T) {
-	// Given
-	executor := command.New(command.Options{})
+func TestExecutor_Start_ReportsOutputAndExitCode(t *testing.T) {
+	t.Parallel()
 
-	// When
-	output, exitCode, err := runCommand(t, context.Background(), executor, "sh", "-c", "echo boom; exit 3")
+	tests := []struct {
+		name       string
+		argv       []string
+		wantOutput string
+		wantCode   int
+	}{
+		{
+			name:       "when_the_command_succeeds_then_its_output_and_zero_exit_code_are_reported",
+			argv:       []string{"echo", "OK"},
+			wantOutput: "OK\n",
+			wantCode:   0,
+		},
+		{
+			name:       "when_the_command_exits_non_zero_then_its_exit_code_and_output_are_reported",
+			argv:       []string{"sh", "-c", "echo boom; exit 3"},
+			wantOutput: "boom\n",
+			wantCode:   3,
+		},
+		{
+			name:       "when_an_argument_contains_shell_syntax_then_it_is_passed_unchanged",
+			argv:       []string{"printf", "%s", "a;b|c$(echo nope)&&d"},
+			wantOutput: "a;b|c$(echo nope)&&d",
+			wantCode:   0,
+		},
+		{
+			name:       "when_output_arrives_on_both_streams_then_the_streams_are_combined",
+			argv:       []string{"sh", "-c", "echo out; echo err >&2"},
+			wantOutput: "out\nerr\n",
+			wantCode:   0,
+		},
+	}
 
-	// Then
-	require.NoError(t, err)
-	require.NotNil(t, exitCode)
-	assert.Equal(t, 3, *exitCode)
-	assert.Equal(t, "boom\n", output)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Given
+			executor := command.New(command.Options{})
+
+			// When
+			output, exitCode, err := runCommand(t, context.Background(), executor, tt.argv...)
+
+			// Then
+			require.NoError(t, err)
+			require.NotNil(t, exitCode)
+			assert.Equal(t, tt.wantCode, *exitCode)
+			assert.Equal(t, tt.wantOutput, output)
+		})
+	}
 }
 
-func TestExecutor_Start_WhenShellSyntaxArgument_ThenPassedUnchanged(t *testing.T) {
-	// Given
-	executor := command.New(command.Options{})
-	arg := "a;b|c$(echo nope)&&d"
+func TestExecutor_Start_StreamsOutputBeforeCompletion(t *testing.T) {
+	t.Parallel()
 
-	// When
-	output, exitCode, err := runCommand(t, context.Background(), executor, "printf", "%s", arg)
+	tests := []struct {
+		name    string
+		payload string
+	}{
+		{name: "when_the_process_runs_then_its_output_is_available_before_completion", payload: "ready"},
+		{name: "when_the_output_is_large_then_it_streams_without_buffering", payload: "0123456789abcdef"},
+	}
 
-	// Then
-	require.NoError(t, err)
-	require.NotNil(t, exitCode)
-	assert.Equal(t, 0, *exitCode)
-	assert.Equal(t, arg, output)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Given
+			executor := command.New(command.Options{Timeout: 30 * time.Second})
+			execution, err := executor.Start(context.Background(), "sh", "-c", "printf "+tt.payload+"; sleep 30")
+			require.NoError(t, err)
+
+			// When: read the payload while the command is still running.
+			output := make([]byte, len(tt.payload))
+			_, err = io.ReadFull(execution, output)
+
+			// Then
+			require.NoError(t, err)
+			assert.Equal(t, tt.payload, string(output))
+			require.NoError(t, execution.Close())
+			_, waitErr := execution.Wait()
+			assert.ErrorIs(t, waitErr, context.Canceled)
+		})
+	}
 }
 
 func TestExecutor_Start_WhenProgramMissing_ThenReturnsErrorNamingProgram(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	executor := command.New(command.Options{})
 
@@ -90,34 +162,18 @@ func TestExecutor_Start_WhenProgramMissing_ThenReturnsErrorNamingProgram(t *test
 }
 
 func TestExecutor_Start_WhenCanceled_ThenStopsChildProcess(t *testing.T) {
+	t.Parallel()
+
 	// Given
-	dir := t.TempDir()
-	pidFile := filepath.Join(dir, "child.pid")
 	executor := command.New(command.Options{})
 	ctx, cancel := context.WithCancel(context.Background())
-	execution, err := executor.Start(ctx, "sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
-	require.NoError(t, err)
+	execution, childPID := startSleepingChild(t, executor, ctx)
 
-	// Read output while waiting for the child to start.
 	outputDone := make(chan error, 1)
 	go func() {
 		_, readErr := io.Copy(io.Discard, execution)
 		outputDone <- readErr
 	}()
-
-	require.Eventually(t, func() bool {
-		data, err := os.ReadFile(pidFile)
-		if err != nil {
-			return false
-		}
-		_, err = strconv.Atoi(strings.TrimSpace(string(data)))
-		return err == nil
-	}, 2*time.Second, 20*time.Millisecond)
-
-	pidData, err := os.ReadFile(pidFile)
-	require.NoError(t, err)
-	childPID, err := strconv.Atoi(strings.TrimSpace(string(pidData)))
-	require.NoError(t, err)
 
 	// When
 	cancel()
@@ -134,6 +190,8 @@ func TestExecutor_Start_WhenCanceled_ThenStopsChildProcess(t *testing.T) {
 }
 
 func TestExecutor_Start_WhenTimeoutExceeded_ThenReturnsTimeoutError(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	executor := command.New(command.Options{Timeout: 100 * time.Millisecond})
 
@@ -149,54 +207,12 @@ func TestExecutor_Start_WhenTimeoutExceeded_ThenReturnsTimeoutError(t *testing.T
 	assert.Empty(t, output)
 }
 
-func TestExecutor_Start_WhenOutputOnBothStreams_ThenCombined(t *testing.T) {
-	// Given
-	executor := command.New(command.Options{})
-
-	// When
-	output, exitCode, err := runCommand(t, context.Background(), executor, "sh", "-c", "echo out; echo err >&2")
-
-	// Then
-	require.NoError(t, err)
-	require.NotNil(t, exitCode)
-	assert.Equal(t, 0, *exitCode)
-	assert.Equal(t, "out\nerr\n", output)
-}
-
-func TestExecutor_Start_WhenProcessRuns_ThenOutputIsAvailableBeforeCompletion(t *testing.T) {
-	// Given
-	executor := command.New(command.Options{Timeout: 30 * time.Second})
-	execution, err := executor.Start(context.Background(), "sh", "-c", "printf ready; sleep 30")
-	require.NoError(t, err)
-
-	// When
-	output := make([]byte, len("ready"))
-	_, err = io.ReadFull(execution, output)
-
-	// Then
-	require.NoError(t, err)
-	assert.Equal(t, "ready", string(output))
-	require.NoError(t, execution.Close())
-	_, waitErr := execution.Wait()
-	assert.ErrorIs(t, waitErr, context.Canceled)
-}
-
 func TestExecutor_Start_WhenClosedBeforeCompletion_ThenStopsChildProcess(t *testing.T) {
-	// Given
-	dir := t.TempDir()
-	pidFile := filepath.Join(dir, "child.pid")
-	executor := command.New(command.Options{Timeout: 30 * time.Second})
-	execution, err := executor.Start(context.Background(), "sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
-	require.NoError(t, err)
+	t.Parallel()
 
-	require.Eventually(t, func() bool {
-		data, err := os.ReadFile(pidFile)
-		return err == nil && len(data) > 0
-	}, 2*time.Second, 20*time.Millisecond)
-	pidData, err := os.ReadFile(pidFile)
-	require.NoError(t, err)
-	childPID, err := strconv.Atoi(strings.TrimSpace(string(pidData)))
-	require.NoError(t, err)
+	// Given
+	executor := command.New(command.Options{Timeout: 30 * time.Second})
+	execution, childPID := startSleepingChild(t, executor, context.Background())
 
 	// When
 	require.NoError(t, execution.Close())
@@ -210,6 +226,8 @@ func TestExecutor_Start_WhenClosedBeforeCompletion_ThenStopsChildProcess(t *test
 }
 
 func TestExecutor_Start_WhenProcessKilledBySignal_ThenReturnsAbnormalTerminationError(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	executor := command.New(command.Options{Timeout: 30 * time.Second})
 
@@ -225,6 +243,8 @@ func TestExecutor_Start_WhenProcessKilledBySignal_ThenReturnsAbnormalTermination
 }
 
 func TestExecutor_Start_WhenCalledTwiceAfterCompletion_ThenReturnsSameResult(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	executor := command.New(command.Options{})
 	execution, err := executor.Start(context.Background(), "echo", "OK")

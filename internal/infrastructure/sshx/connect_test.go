@@ -14,9 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 	gossh "golang.org/x/crypto/ssh"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/sshx"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/sshx/sshxtest"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/sshx"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/sshx/sshxtest"
 )
 
 // privilegePrefix is the prefix a command of a non-root user is raised with.
@@ -77,137 +77,35 @@ func connectTest(t *testing.T, s *sshxtest.Server, user string) *sshx.Client {
 	return client
 }
 
-func TestConnect_WhenKeyFileMissing_ThenErrorNamesKeyAndNoConnectionAttempt(t *testing.T) {
-	// Given
-	s := sshxtest.New(t, nil)
-	entry := serverEntry(t, s, "root")
-	entry.KeyPath = filepath.Join(t.TempDir(), "missing-key")
+// silentListener returns the port of a listener on 127.0.0.1 that accepts
+// connections and never answers them. The listener is closed when the test
+// ends.
+func silentListener(t *testing.T) int {
+	t.Helper()
 
-	// When
-	client, err := sshx.Connect(context.Background(), sshx.Options{Server: entry})
-
-	// Then
-	require.Error(t, err)
-	assert.Nil(t, client)
-	assert.Contains(t, err.Error(), entry.KeyPath)
-	assert.Zero(t, s.ExecCount(), "no command must run without a key")
-}
-
-func TestConnect_WhenPinnedKeyMatches_ThenConnectionWorks(t *testing.T) {
-	// Given
-	s := sshxtest.New(t, nil)
-	entry := serverEntry(t, s, "root")
-	entry.PinnedKey = s.HostKeyLine()
-
-	// When
-	client, err := sshx.Connect(context.Background(), sshx.Options{Server: entry})
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer client.Close()
+	t.Cleanup(func() { _ = listener.Close() })
 
-	// Then
-	res, runErr := client.Run(context.Background(), []string{"echo", "hello"})
-	require.NoError(t, runErr)
-	assert.Equal(t, "hello\n", res.Output)
-}
+	go func() {
+		// Every connection stays open and silent until the listener closes.
+		var held []net.Conn
+		defer func() {
+			for _, conn := range held {
+				_ = conn.Close()
+			}
+		}()
 
-func TestConnect_WhenHostKeyChanged_ThenRefusedAndNoCommandRuns(t *testing.T) {
-	// Given a pinned key from one server and a different server presenting a
-	// different host key
-	pinned := sshxtest.New(t, nil)
-	hostKey := pinned.HostKeyLine()
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			held = append(held, conn)
+		}
+	}()
 
-	rebuilt := sshxtest.New(t, nil)
-	entry := serverEntry(t, rebuilt, "root")
-	entry.PinnedKey = hostKey
-
-	// When
-	client, err := sshx.Connect(context.Background(), sshx.Options{Server: entry})
-
-	// Then
-	require.ErrorIs(t, err, sshx.ErrHostKeyChanged)
-	assert.Nil(t, client)
-	assert.Zero(t, rebuilt.ExecCount(), "no command must run on a server with a changed key")
-}
-
-func TestConnect_WhenServerUnpinnedAndConfirmed_ThenKeyIsStoredAndConnectionWorks(t *testing.T) {
-	// Given
-	s := sshxtest.New(t, nil)
-	entry := serverEntry(t, s, "root")
-	var saved string
-	prompt := &fakePrompt{answer: true}
-
-	// When
-	client, err := sshx.Connect(context.Background(), sshx.Options{
-		Server: entry,
-		Prompt: prompt,
-		Save:   func(pinnedKey string) error { saved = pinnedKey; return nil },
-	})
-	require.NoError(t, err)
-	defer client.Close()
-
-	// Then
-	assert.Equal(t, s.HostKeyLine(), saved, "the presented key must be stored as the pinned key")
-	require.Len(t, prompt.hosts, 1)
-	assert.Equal(t, entry.Address, prompt.hosts[0])
-	require.Len(t, prompt.fingerprints, 1)
-	assert.Equal(t, gossh.FingerprintSHA256(parseHostKey(t, s)), prompt.fingerprints[0])
-	assert.Zero(t, s.ExecCount(), "fetching the key must run no command")
-}
-
-func TestConnect_WhenServerUnpinnedAndRejected_ThenNothingStoredAndNoCommand(t *testing.T) {
-	// Given
-	s := sshxtest.New(t, nil)
-	entry := serverEntry(t, s, "root")
-	saveCalled := false
-	prompt := &fakePrompt{answer: false}
-
-	// When
-	client, err := sshx.Connect(context.Background(), sshx.Options{
-		Server: entry,
-		Prompt: prompt,
-		Save:   func(pinnedKey string) error { saveCalled = true; return nil },
-	})
-
-	// Then
-	require.ErrorIs(t, err, sshx.ErrHostKeyUnconfirmed)
-	assert.Nil(t, client)
-	assert.False(t, saveCalled)
-	assert.Zero(t, s.ExecCount())
-}
-
-func TestConnect_WhenServerUnpinnedAndNoPrompt_ThenFailsWithExplanation(t *testing.T) {
-	// Given
-	s := sshxtest.New(t, nil)
-	entry := serverEntry(t, s, "root")
-
-	// When
-	client, err := sshx.Connect(context.Background(), sshx.Options{Server: entry})
-
-	// Then
-	require.Error(t, err)
-	assert.Nil(t, client)
-	assert.ErrorContains(t, err, "terminal")
-	assert.Zero(t, s.ExecCount())
-}
-
-func TestConnect_WhenSaveFails_ThenConnectionFails(t *testing.T) {
-	// Given
-	s := sshxtest.New(t, nil)
-	entry := serverEntry(t, s, "root")
-	saveErr := errors.New("disk on fire")
-	prompt := &fakePrompt{answer: true}
-
-	// When
-	client, err := sshx.Connect(context.Background(), sshx.Options{
-		Server: entry,
-		Prompt: prompt,
-		Save:   func(pinnedKey string) error { return saveErr },
-	})
-
-	// Then
-	require.Error(t, err)
-	assert.Nil(t, client)
-	assert.ErrorIs(t, err, saveErr)
+	return listener.Addr().(*net.TCPAddr).Port
 }
 
 // parseHostKey returns the host key the test server presents.
@@ -220,34 +118,193 @@ func parseHostKey(t *testing.T, s *sshxtest.Server) gossh.PublicKey {
 	return key
 }
 
+func TestConnect_VerifiesTheHostKey(t *testing.T) {
+	t.Parallel()
+
+	t.Run("when_the_key_file_is_missing_then_the_error_names_the_key_and_no_connection_is_attempted", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		s := sshxtest.New(t, nil)
+		entry := serverEntry(t, s, "root")
+		entry.KeyPath = filepath.Join(t.TempDir(), "missing-key")
+
+		// When
+		client, err := sshx.Connect(context.Background(), sshx.Options{Server: entry})
+
+		// Then
+		require.Error(t, err)
+		assert.Nil(t, client)
+		assert.Contains(t, err.Error(), entry.KeyPath)
+		assert.Zero(t, s.ExecCount(), "no command must run without a key")
+	})
+
+	t.Run("when_the_pinned_key_matches_then_the_connection_works", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		s := sshxtest.New(t, nil)
+		entry := serverEntry(t, s, "root")
+		entry.PinnedKey = s.HostKeyLine()
+
+		// When
+		client, err := sshx.Connect(context.Background(), sshx.Options{Server: entry})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close() })
+
+		// Then
+		res, runErr := client.Run(context.Background(), []string{"echo", "hello"})
+		require.NoError(t, runErr)
+		assert.Equal(t, "hello\n", res.Output)
+	})
+
+	t.Run("when_the_host_key_changed_then_the_connection_is_refused_and_no_command_runs", func(t *testing.T) {
+		t.Parallel()
+
+		// Given a pinned key from one server and a different server presenting a
+		// different host key
+		pinned := sshxtest.New(t, nil)
+		s := sshxtest.New(t, nil)
+		entry := serverEntry(t, s, "root")
+		entry.PinnedKey = pinned.HostKeyLine()
+
+		// When
+		client, err := sshx.Connect(context.Background(), sshx.Options{Server: entry})
+
+		// Then
+		require.ErrorIs(t, err, sshx.ErrHostKeyChanged)
+		assert.Nil(t, client)
+		assert.Zero(t, s.ExecCount(), "no command must run on a server with a changed key")
+	})
+
+	t.Run("when_the_server_is_unpinned_and_confirmed_then_the_key_is_stored_and_the_connection_works", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		s := sshxtest.New(t, nil)
+		entry := serverEntry(t, s, "root")
+		var saved string
+		prompt := &fakePrompt{answer: true}
+
+		// When
+		client, err := sshx.Connect(context.Background(), sshx.Options{
+			Server: entry,
+			Prompt: prompt,
+			Save:   func(pinnedKey string) error { saved = pinnedKey; return nil },
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close() })
+
+		// Then
+		assert.Equal(t, s.HostKeyLine(), saved, "the presented key must be stored as the pinned key")
+		require.Len(t, prompt.hosts, 1)
+		assert.Equal(t, entry.Address, prompt.hosts[0])
+		require.Len(t, prompt.fingerprints, 1)
+		assert.Equal(t, gossh.FingerprintSHA256(parseHostKey(t, s)), prompt.fingerprints[0])
+		assert.Zero(t, s.ExecCount(), "fetching the key must run no command")
+	})
+
+	t.Run("when_the_server_is_unpinned_and_rejected_then_nothing_is_stored_and_no_command_runs", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		s := sshxtest.New(t, nil)
+		entry := serverEntry(t, s, "root")
+		saveCalled := false
+		prompt := &fakePrompt{answer: false}
+
+		// When
+		client, err := sshx.Connect(context.Background(), sshx.Options{
+			Server: entry,
+			Prompt: prompt,
+			Save:   func(pinnedKey string) error { saveCalled = true; return nil },
+		})
+
+		// Then
+		require.ErrorIs(t, err, sshx.ErrHostKeyUnconfirmed)
+		assert.Nil(t, client)
+		assert.False(t, saveCalled)
+		assert.Zero(t, s.ExecCount())
+	})
+
+	t.Run("when_the_server_is_unpinned_and_no_prompt_is_given_then_the_error_explains_that_a_terminal_is_needed", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		s := sshxtest.New(t, nil)
+		entry := serverEntry(t, s, "root")
+
+		// When
+		client, err := sshx.Connect(context.Background(), sshx.Options{Server: entry})
+
+		// Then
+		require.Error(t, err)
+		assert.Nil(t, client)
+		assert.ErrorContains(t, err, "terminal")
+		assert.Zero(t, s.ExecCount())
+	})
+
+	t.Run("when_saving_the_pinned_key_fails_then_the_connection_fails", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		s := sshxtest.New(t, nil)
+		entry := serverEntry(t, s, "root")
+		saveErr := errors.New("disk on fire")
+		prompt := &fakePrompt{answer: true}
+
+		// When
+		client, err := sshx.Connect(context.Background(), sshx.Options{
+			Server: entry,
+			Prompt: prompt,
+			Save:   func(pinnedKey string) error { return saveErr },
+		})
+
+		// Then
+		require.Error(t, err)
+		assert.Nil(t, client)
+		assert.ErrorIs(t, err, saveErr)
+	})
+
+	t.Run("when_the_key_is_not_accepted_on_an_unpinned_server_then_no_prompt_is_shown_and_nothing_is_pinned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given a server that accepts only its own client key, and an entry that
+		// presents the client key of a second server, so that the handshake
+		// fails after the host key was exchanged
+		s := sshxtest.New(t, nil)
+		other := sshxtest.New(t, nil)
+		entry := serverEntry(t, s, "root")
+		entry.KeyPath = other.ClientKeyFile()
+		saveCalled := false
+		prompt := &fakePrompt{answer: true}
+
+		// When
+		client, err := sshx.Connect(context.Background(), sshx.Options{
+			Server: entry,
+			Prompt: prompt,
+			Save:   func(pinnedKey string) error { saveCalled = true; return nil },
+		})
+
+		// Then
+		require.Error(t, err)
+		assert.Nil(t, client)
+		assert.ErrorContains(t, err, "failed to reach")
+		assert.Empty(t, prompt.hosts, "the fingerprint must not be asked before the server accepted the key")
+		assert.False(t, saveCalled, "nothing must be pinned for a server that did not accept the key")
+		assert.Zero(t, s.ExecCount())
+	})
+}
+
 func TestConnect_WhenServerNeverCompletesHandshake_ThenContextDeadlineHonored(t *testing.T) {
+	t.Parallel()
+
 	// Given a listener that accepts connections and never answers them, and
 	// a server entry whose key is pinned, so that no key is fetched
 	s := sshxtest.New(t, nil)
-	silent, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = silent.Close() })
-	go func() {
-		// Every connection stays open and silent until the listener closes.
-		var held []net.Conn
-		defer func() {
-			for _, conn := range held {
-				_ = conn.Close()
-			}
-		}()
-
-		for {
-			conn, acceptErr := silent.Accept()
-			if acceptErr != nil {
-				return
-			}
-			held = append(held, conn)
-		}
-	}()
-
 	entry := serverEntry(t, s, "root")
 	entry.PinnedKey = s.HostKeyLine()
-	entry.Port = silent.Addr().(*net.TCPAddr).Port
+	entry.Port = silentListener(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -262,31 +319,4 @@ func TestConnect_WhenServerNeverCompletesHandshake_ThenContextDeadlineHonored(t 
 	assert.Nil(t, client)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, elapsed, 5*time.Second, "the connection must end at the context's deadline, long before the 15 s connect timeout")
-}
-
-func TestConnect_WhenKeyIsNotAcceptedOnUnpinnedServer_ThenNoPromptAndNothingPinned(t *testing.T) {
-	// Given a server that accepts only its own client key, and an entry that
-	// presents the client key of a second server, so that the handshake
-	// fails after the host key was exchanged
-	s := sshxtest.New(t, nil)
-	other := sshxtest.New(t, nil)
-	entry := serverEntry(t, s, "root")
-	entry.KeyPath = other.ClientKeyFile()
-	saveCalled := false
-	prompt := &fakePrompt{answer: true}
-
-	// When
-	client, err := sshx.Connect(context.Background(), sshx.Options{
-		Server: entry,
-		Prompt: prompt,
-		Save:   func(pinnedKey string) error { saveCalled = true; return nil },
-	})
-
-	// Then
-	require.Error(t, err)
-	assert.Nil(t, client)
-	assert.ErrorContains(t, err, "failed to reach")
-	assert.Empty(t, prompt.hosts, "the fingerprint must not be asked before the server accepted the key")
-	assert.False(t, saveCalled, "nothing must be pinned for a server that did not accept the key")
-	assert.Zero(t, s.ExecCount())
 }

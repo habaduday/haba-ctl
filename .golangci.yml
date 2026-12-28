@@ -12,7 +12,9 @@ linters:
     - gocyclo
     - godox
     - misspell
+    - paralleltest
     - testifylint
+    - thelper
   settings:
     goconst:
       min-len: 3

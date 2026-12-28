@@ -12,8 +12,8 @@ import (
 	"net"
 	"net/http"
 
-	"github.com/habaduday/haba-proxy/internal/application/agentclient/gen"
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient/gen"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
 // AgentAddr is the address the agent listens on. The deployment writes it to

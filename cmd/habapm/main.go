@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/habaduday/haba-proxy/internal/application/cli"
+	"github.com/habaduday/haba-ctl/internal/application/cli"
 )
 
 func main() {

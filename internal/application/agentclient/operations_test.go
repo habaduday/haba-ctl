@@ -11,92 +11,104 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/application/agentclient/gen"
-	"github.com/habaduday/haba-proxy/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient/gen"
+	"github.com/habaduday/haba-ctl/internal/domain"
 )
 
-func TestCheckVersion_WhenVersionsMatch_ThenNoError(t *testing.T) {
-	// Given
-	f := newFakeAgent(t)
-	f.mu.Lock()
-	f.info["version"] = domain.Version
-	f.mu.Unlock()
-	client := f.newClient(t, "token")
+func TestClient_CheckVersion_HandlesAVersionMismatch(t *testing.T) {
+	t.Parallel()
 
-	// When
-	err := client.CheckVersion(context.Background(), false)
+	t.Run("when_the_versions_match_then_no_error_is_returned", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
+		// Given
+		f := newFakeAgent(t)
+		f.setVersion(domain.Version)
+		client := f.newClient(t, "token")
+
+		// When
+		err := client.CheckVersion(context.Background(), false)
+
+		// Then
+		require.NoError(t, err)
+	})
+
+	t.Run("when_the_versions_differ_then_the_error_carries_both_versions", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		f := newFakeAgent(t)
+		f.setVersion("9.9.9")
+		client := f.newClient(t, "token")
+
+		// When
+		err := client.CheckVersion(context.Background(), false)
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "9.9.9")
+		assert.ErrorContains(t, err, domain.Version)
+
+		var mismatch *VersionMismatchError
+		require.ErrorAs(t, err, &mismatch)
+		assert.Equal(t, "9.9.9", mismatch.Agent)
+		assert.Equal(t, domain.Version, mismatch.Manager)
+	})
+
+	t.Run("when_the_mismatch_is_allowed_then_no_error_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		f := newFakeAgent(t)
+		f.setVersion("9.9.9")
+		client := f.newClient(t, "token")
+
+		// When
+		err := client.CheckVersion(context.Background(), true)
+
+		// Then
+		require.NoError(t, err)
+	})
 }
 
-func TestCheckVersion_WhenVersionsDiffer_ThenErrorCarriesBothVersions(t *testing.T) {
-	// Given
-	f := newFakeAgent(t)
-	f.mu.Lock()
-	f.info["version"] = "9.9.9"
-	f.mu.Unlock()
-	client := f.newClient(t, "token")
+func TestClient_StartOperation_ResolvesTheOperationName(t *testing.T) {
+	t.Parallel()
 
-	// When
-	err := client.CheckVersion(context.Background(), false)
+	t.Run("when_the_name_is_known_then_the_right_operation_is_started", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "9.9.9")
-	assert.ErrorContains(t, err, domain.Version)
+		// Given
+		f := newFakeAgent(t)
+		client := f.newClient(t, "token")
 
-	var mismatch *VersionMismatchError
-	require.ErrorAs(t, err, &mismatch)
-	assert.Equal(t, "9.9.9", mismatch.Agent)
-	assert.Equal(t, domain.Version, mismatch.Manager)
-}
+		// When
+		job, err := client.StartOperation(context.Background(), domain.EchoOkOperation)
 
-func TestCheckVersion_WhenMismatchAllowed_ThenNoError(t *testing.T) {
-	// Given
-	f := newFakeAgent(t)
-	f.mu.Lock()
-	f.info["version"] = "9.9.9"
-	f.mu.Unlock()
-	client := f.newClient(t, "token")
+		// Then
+		require.NoError(t, err)
+		require.NotNil(t, job)
+		assert.Equal(t, "job-1", job.ID)
+		require.Len(t, f.paths, 1)
+		assert.Equal(t, "/operations/echo_ok", f.paths[0])
+	})
 
-	// When
-	err := client.CheckVersion(context.Background(), true)
+	t.Run("when_the_name_is_unknown_then_the_error_names_the_known_operations_and_no_request_is_sent", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
-}
+		// Given
+		f := newFakeAgent(t)
+		client := f.newClient(t, "token")
 
-func TestStartOperation_WhenKnownName_ThenRightOperationStarted(t *testing.T) {
-	// Given
-	f := newFakeAgent(t)
-	client := f.newClient(t, "token")
+		// When
+		job, err := client.StartOperation(context.Background(), "install_docker")
 
-	// When
-	job, err := client.StartOperation(context.Background(), domain.EchoOkOperation)
-
-	// Then
-	require.NoError(t, err)
-	require.NotNil(t, job)
-	assert.Equal(t, "job-1", job.ID)
-	require.Len(t, f.paths, 1)
-	assert.Equal(t, "/operations/echo_ok", f.paths[0])
-}
-
-func TestStartOperation_WhenUnknownName_ThenErrorNamesKnownOperationsAndNoRequest(t *testing.T) {
-	// Given
-	f := newFakeAgent(t)
-	client := f.newClient(t, "token")
-
-	// When
-	job, err := client.StartOperation(context.Background(), "install_docker")
-
-	// Then
-	require.Error(t, err)
-	assert.Nil(t, job)
-	assert.ErrorContains(t, err, "install_docker")
-	assert.ErrorContains(t, err, domain.EchoOkOperation)
-	assert.Zero(t, f.requestCount(), "no request must be sent for an unknown operation")
+		// Then
+		require.Error(t, err)
+		assert.Nil(t, job)
+		assert.ErrorContains(t, err, "install_docker")
+		assert.ErrorContains(t, err, domain.EchoOkOperation)
+		assert.Zero(t, f.requestCount(), "no request must be sent for an unknown operation")
+	})
 }
 
 // syncWriter is a writer whose written content can be read while another
@@ -148,7 +160,64 @@ func (f *runningFakeAgent) finish(status string, output string) {
 	f.output = output
 }
 
-func TestWait_WhenOutputGrowsWhileRunning_ThenPrintedBeforeFinish(t *testing.T) {
+func TestClient_Wait_ReturnsTheFinishedJob(t *testing.T) {
+	t.Parallel()
+
+	t.Run("when_the_job_fails_then_the_finished_job_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		f := newRunningFakeAgent(t)
+		f.finish("failed", "the command broke\n")
+		client := f.newClient(t, "token")
+
+		// When
+		job, err := client.Wait(context.Background(), "job-1", &bytes.Buffer{})
+
+		// Then
+		require.NoError(t, err)
+		require.NotNil(t, job)
+		assert.Equal(t, gen.JobStatusFailed, job.Status)
+	})
+
+	t.Run("when_the_job_is_canceled_then_the_finished_job_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		f := newRunningFakeAgent(t)
+		f.finish("canceled", "")
+		client := f.newClient(t, "token")
+
+		// When
+		job, err := client.Wait(context.Background(), "job-1", &bytes.Buffer{})
+
+		// Then
+		require.NoError(t, err)
+		require.NotNil(t, job)
+		assert.Equal(t, gen.JobStatusCanceled, job.Status)
+	})
+
+	t.Run("when_the_context_is_canceled_then_wait_stops", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		f := newRunningFakeAgent(t)
+		client := f.newClient(t, "token")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		// When
+		_, err := client.Wait(ctx, "job-1", &bytes.Buffer{})
+
+		// Then
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+func TestClient_Wait_WhenOutputGrowsWhileRunning_ThenPrintedBeforeFinish(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	f := newRunningFakeAgent(t)
 	client := f.newClient(t, "token")
@@ -180,58 +249,11 @@ func TestWait_WhenOutputGrowsWhileRunning_ThenPrintedBeforeFinish(t *testing.T) 
 	assert.Equal(t, "starting...\nOK\n", out.String())
 }
 
-func TestWait_WhenJobFails_ThenFinishedJobReturned(t *testing.T) {
+func TestClient_Cancel_WhenJobRunning_ThenCanceledJobReturned(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	f := newRunningFakeAgent(t)
-	f.finish("failed", "the command broke\n")
-	client := f.newClient(t, "token")
-
-	// When
-	job, err := client.Wait(context.Background(), "job-1", &bytes.Buffer{})
-
-	// Then
-	require.NoError(t, err)
-	require.NotNil(t, job)
-	assert.Equal(t, gen.JobStatusFailed, job.Status)
-}
-
-func TestWait_WhenJobCanceled_ThenFinishedJobReturned(t *testing.T) {
-	// Given
-	f := newRunningFakeAgent(t)
-	f.finish("canceled", "")
-	client := f.newClient(t, "token")
-
-	// When
-	job, err := client.Wait(context.Background(), "job-1", &bytes.Buffer{})
-
-	// Then
-	require.NoError(t, err)
-	require.NotNil(t, job)
-	assert.Equal(t, gen.JobStatusCanceled, job.Status)
-}
-
-func TestWait_WhenContextCancelled_ThenWaitStops(t *testing.T) {
-	// Given
-	f := newRunningFakeAgent(t)
-	client := f.newClient(t, "token")
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	// When
-	_, err := client.Wait(ctx, "job-1", &bytes.Buffer{})
-
-	// Then
-	require.Error(t, err)
-	assert.ErrorIs(t, err, context.Canceled)
-}
-
-func TestCancel_WhenJobRunning_ThenCanceledJobReturned(t *testing.T) {
-	// Given
-	f := newFakeAgent(t)
-	f.mu.Lock()
-	f.job["status"] = "running"
-	f.output = "starting..."
-	f.mu.Unlock()
 	client := f.newClient(t, "token")
 
 	// When

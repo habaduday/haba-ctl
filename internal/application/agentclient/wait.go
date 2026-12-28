@@ -6,7 +6,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/habaduday/haba-proxy/internal/application/agentclient/gen"
+	"github.com/habaduday/haba-ctl/internal/application/agentclient/gen"
 )
 
 // The polling interval starts small and grows to a fixed maximum, so a short

@@ -1,4 +1,4 @@
-module github.com/habaduday/haba-proxy
+module github.com/habaduday/haba-ctl
 
 go 1.27.5
 

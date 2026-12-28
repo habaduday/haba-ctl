@@ -1,20 +1,20 @@
-# HABA-proxy
+# HABA-CTL
 
 [![Go Version][go-version-badge]][go-version-link]
 [![CI][ci-badge]][ci-link]
 [![Code Coverage][codecov-badge]][codecov-link]
 
-[go-version-badge]: https://img.shields.io/github/go-mod/go-version/habaduday/haba-proxy?label=Go&logo=go
+[go-version-badge]: https://img.shields.io/github/go-mod/go-version/habaduday/haba-ctl?label=Go&logo=go
 [go-version-link]: https://go.dev/dl/
-[ci-badge]: https://github.com/habaduday/haba-proxy/actions/workflows/ci.yml/badge.svg
-[ci-link]: https://github.com/habaduday/haba-proxy/actions/workflows/ci.yml
-[codecov-badge]: https://codecov.io/gh/habaduday/haba-proxy/graph/badge.svg
-[codecov-link]: https://codecov.io/gh/habaduday/haba-proxy
+[ci-badge]: https://github.com/habaduday/haba-ctl/actions/workflows/ci.yml/badge.svg
+[ci-link]: https://github.com/habaduday/haba-ctl/actions/workflows/ci.yml
+[codecov-badge]: https://codecov.io/gh/habaduday/haba-ctl/graph/badge.svg
+[codecov-link]: https://codecov.io/gh/habaduday/haba-ctl
 
 The repository holds two programs:
 
-- `habapa` is the agent that runs on a server. It runs operations from its catalog as background jobs and answers an HTTP API on the loopback interface only.
-- `habapm` is the manager that runs on the user's machine. It installs the agent on a server over SSH and talks to the installed agent through the same SSH connection.
+- `habapa` is the process agent that runs on a server. It runs operations from its catalog as background jobs and answers an HTTP API on the loopback interface only.
+- `habapm` is the process manager that runs on the user's machine. It installs the agent on a server over SSH and talks to the installed agent through the same SSH connection.
 
 ## Building
 

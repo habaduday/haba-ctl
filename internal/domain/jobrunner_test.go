@@ -13,8 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/habaduday/haba-proxy/internal/domain"
-	"github.com/habaduday/haba-proxy/internal/infrastructure/jobstore"
+	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/jobstore"
 )
 
 func newTestRunner(t *testing.T, ops ...domain.Operation) (*domain.JobRunner, *jobstore.Memory) {
@@ -36,82 +36,149 @@ func waitForStatus(t *testing.T, runner *domain.JobRunner, id string, status dom
 	return job
 }
 
-func TestJobRunner_Start_WhenSuccessfulJob_ThenLifecycleCompletes(t *testing.T) {
-	// Given
-	op := domain.Operation{Name: "write", Run: operationExecution("done", 0)}
-	runner, _ := newTestRunner(t, op)
+func TestJobRunner_Start_RecordsOutcome(t *testing.T) {
+	t.Parallel()
 
-	// When
-	created, err := runner.Start(context.Background(), "write")
+	t.Run("when_the_operation_succeeds_then_the_lifecycle_completes", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	require.NoError(t, err)
-	assert.Equal(t, domain.JobStatusQueued, created.Status)
-	assert.False(t, created.CreatedAt.IsZero())
-	assert.Nil(t, created.StartedAt)
+		// Given
+		op := domain.Operation{Name: "write", Run: operationExecution("done", 0)}
+		runner, _ := newTestRunner(t, op)
 
-	got := waitForStatus(t, runner, created.ID, domain.JobStatusSucceeded)
-	require.NotNil(t, got.StartedAt)
-	require.NotNil(t, got.FinishedAt)
-	require.NotNil(t, got.ExitCode)
-	assert.Equal(t, 0, *got.ExitCode)
-	assert.Empty(t, got.Error)
+		// When
+		created, err := runner.Start(context.Background(), "write")
 
-	out, err := runner.ReadOutput(context.Background(), created.ID, 0)
-	require.NoError(t, err)
-	assert.Equal(t, "done", out.Output)
+		// Then
+		require.NoError(t, err)
+		assert.Equal(t, domain.JobStatusQueued, created.Status)
+		assert.False(t, created.CreatedAt.IsZero())
+		assert.Nil(t, created.StartedAt)
+
+		got := waitForStatus(t, runner, created.ID, domain.JobStatusSucceeded)
+		require.NotNil(t, got.StartedAt)
+		require.NotNil(t, got.FinishedAt)
+		require.NotNil(t, got.ExitCode)
+		assert.Equal(t, 0, *got.ExitCode)
+		assert.Empty(t, got.Error)
+
+		out, err := runner.ReadOutput(context.Background(), created.ID, 0)
+		require.NoError(t, err)
+		assert.Equal(t, "done", out.Output)
+	})
+
+	t.Run("when_the_operation_fails_then_the_status_is_failed_with_the_error", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		op := domain.Operation{Name: "fail", Run: operationError(errors.New("boom"))}
+		runner, _ := newTestRunner(t, op)
+
+		// When
+		created, err := runner.Start(context.Background(), "fail")
+		require.NoError(t, err)
+
+		// Then
+		got := waitForStatus(t, runner, created.ID, domain.JobStatusFailed)
+		assert.Contains(t, got.Error, "boom")
+	})
+
+	t.Run("when_the_operation_is_unknown_then_operation_not_found_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		runner, _ := newTestRunner(t)
+
+		// When
+		_, err := runner.Start(context.Background(), "missing")
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrOperationNotFound)
+	})
+
+	t.Run("when_the_exit_code_is_missing_then_the_job_fails", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		missing := domain.Operation{Name: "missing", Run: func(context.Context) (domain.Execution, error) {
+			return newFakeExecution("partial", nil, nil), nil
+		}}
+		runner, _ := newTestRunner(t, missing)
+
+		// When
+		job, err := runner.Start(context.Background(), "missing")
+		require.NoError(t, err)
+
+		// Then
+		got := waitForStatus(t, runner, job.ID, domain.JobStatusFailed)
+		assert.Contains(t, got.Error, "without an exit code")
+	})
+
+	t.Run("when_the_exit_code_is_nonzero_then_the_job_fails_with_that_code", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		nonzero := domain.Operation{Name: "nonzero", Run: operationExecution("failed", 3)}
+		runner, _ := newTestRunner(t, nonzero)
+
+		// When
+		job, err := runner.Start(context.Background(), "nonzero")
+		require.NoError(t, err)
+
+		// Then
+		got := waitForStatus(t, runner, job.ID, domain.JobStatusFailed)
+		assert.Contains(t, got.Error, "code 3")
+		require.NotNil(t, got.ExitCode)
+		assert.Equal(t, 3, *got.ExitCode)
+	})
 }
 
-func TestJobRunner_Start_WhenOperationFails_ThenStatusFailedWithError(t *testing.T) {
-	// Given
-	op := domain.Operation{Name: "fail", Run: operationError(errors.New("boom"))}
-	runner, _ := newTestRunner(t, op)
+func TestJobRunner_Cancel_RejectsFinishedAndUnknownJobs(t *testing.T) {
+	t.Parallel()
 
-	// When
-	created, err := runner.Start(context.Background(), "fail")
-	require.NoError(t, err)
+	t.Run("when_the_job_already_finished_then_job_finished_is_returned", func(t *testing.T) {
+		t.Parallel()
 
-	// Then
-	got := waitForStatus(t, runner, created.ID, domain.JobStatusFailed)
-	assert.Contains(t, got.Error, "boom")
-}
+		// Given
+		op := domain.Operation{Name: "quick", Run: operationExecution("", 0)}
+		runner, _ := newTestRunner(t, op)
+		job, err := runner.Start(context.Background(), "quick")
+		require.NoError(t, err)
+		waitForStatus(t, runner, job.ID, domain.JobStatusSucceeded)
 
-func TestJobRunner_Start_WhenOperationUnknown_ThenReturnsOperationNotFound(t *testing.T) {
-	// Given
-	runner, _ := newTestRunner(t)
+		// When
+		_, err = runner.Cancel(context.Background(), job.ID)
 
-	// When
-	_, err := runner.Start(context.Background(), "missing")
+		// Then
+		require.ErrorIs(t, err, domain.ErrJobFinished)
+	})
 
-	// Then
-	require.ErrorIs(t, err, domain.ErrOperationNotFound)
+	t.Run("when_the_job_is_unknown_then_job_not_found_is_returned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		runner, _ := newTestRunner(t)
+
+		// When
+		_, err := runner.Cancel(context.Background(), "missing")
+
+		// Then
+		require.ErrorIs(t, err, domain.ErrJobNotFound)
+	})
 }
 
 func TestJobRunner_Start_WhenJobsShareLock_ThenSecondWaitsForFirst(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	firstStarted := make(chan struct{})
 	firstRelease := make(chan struct{})
 	secondStarted := make(chan struct{})
 	secondRelease := make(chan struct{})
-	var active atomic.Int32
-	var maxActive atomic.Int32
+	var counter runCounter
 
-	lockedRun := func(started, release chan struct{}) domain.OperationFunc {
-		return func(context.Context) (domain.Execution, error) {
-			current := active.Add(1)
-			defer active.Add(-1)
-			for {
-				prev := maxActive.Load()
-				if current <= prev || maxActive.CompareAndSwap(prev, current) {
-					break
-				}
-			}
-			return gatedExecution(started, release), nil
-		}
-	}
-
-	first := domain.Operation{Name: "first", Locks: []string{"apt"}, Run: lockedRun(firstStarted, firstRelease)}
-	second := domain.Operation{Name: "second", Locks: []string{"apt"}, Run: lockedRun(secondStarted, secondRelease)}
+	first := countingLockedRun(&counter, "first", firstStarted, firstRelease)
+	second := countingLockedRun(&counter, "second", secondStarted, secondRelease)
 	runner, _ := newTestRunner(t, first, second)
 
 	// When
@@ -133,10 +200,12 @@ func TestJobRunner_Start_WhenJobsShareLock_ThenSecondWaitsForFirst(t *testing.T)
 	<-secondStarted
 	close(secondRelease)
 	waitForStatus(t, runner, secondJob.ID, domain.JobStatusSucceeded)
-	assert.Equal(t, int32(1), maxActive.Load())
+	assert.Equal(t, 1, counter.max())
 }
 
 func TestJobRunner_Start_WhenJobHasNoLock_ThenRunsAlongsideLockedJob(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	lockedStarted := make(chan struct{})
 	lockedOp := domain.Operation{
@@ -168,6 +237,8 @@ func TestJobRunner_Start_WhenJobHasNoLock_ThenRunsAlongsideLockedJob(t *testing.
 }
 
 func TestJobRunner_Cancel_WhenRunning_ThenMarksCanceledOnlyAfterOperationExits(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	started := make(chan struct{})
 	releaseExit := make(chan struct{})
@@ -211,6 +282,8 @@ func TestJobRunner_Cancel_WhenRunning_ThenMarksCanceledOnlyAfterOperationExits(t
 }
 
 func TestJobRunner_Cancel_WhenConflictingJobQueued_ThenQueuedJobWaitsForCanceledOperationExit(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	started := make(chan struct{})
 	releaseExit := make(chan struct{})
@@ -259,6 +332,8 @@ func TestJobRunner_Cancel_WhenConflictingJobQueued_ThenQueuedJobWaitsForCanceled
 }
 
 func TestJobRunner_Cancel_WhenQueued_ThenMarksCanceledWithoutRunning(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	started := make(chan struct{})
 	var ran atomic.Bool
@@ -304,33 +379,9 @@ func TestJobRunner_Cancel_WhenQueued_ThenMarksCanceledWithoutRunning(t *testing.
 	assert.Equal(t, domain.JobStatusCanceled, got.Status)
 }
 
-func TestJobRunner_Cancel_WhenFinished_ThenReturnsJobFinished(t *testing.T) {
-	// Given
-	op := domain.Operation{Name: "quick", Run: operationExecution("", 0)}
-	runner, _ := newTestRunner(t, op)
-	job, err := runner.Start(context.Background(), "quick")
-	require.NoError(t, err)
-	waitForStatus(t, runner, job.ID, domain.JobStatusSucceeded)
-
-	// When
-	_, err = runner.Cancel(context.Background(), job.ID)
-
-	// Then
-	require.ErrorIs(t, err, domain.ErrJobFinished)
-}
-
-func TestJobRunner_Cancel_WhenUnknown_ThenReturnsNotFound(t *testing.T) {
-	// Given
-	runner, _ := newTestRunner(t)
-
-	// When
-	_, err := runner.Cancel(context.Background(), "missing")
-
-	// Then
-	require.ErrorIs(t, err, domain.ErrJobNotFound)
-}
-
 func TestJobRunner_Sweep_WhenFinishedJobExpired_ThenRemovesIt(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	var clockMu sync.Mutex
@@ -367,25 +418,18 @@ func TestJobRunner_Sweep_WhenFinishedJobExpired_ThenRemovesIt(t *testing.T) {
 }
 
 func TestJobRunner_Sweep_WhenOverMax_ThenRemovesOldestFinishedOnly(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	store := jobstore.NewMemory()
 	ctx := context.Background()
 
-	mk := func(id string, status domain.JobStatus, finishedAt time.Time) domain.Job {
-		job := domain.Job{ID: id, Operation: "x", Status: status, CreatedAt: base}
-		if !finishedAt.IsZero() {
-			f := finishedAt
-			job.FinishedAt = &f
-		}
-		return job
-	}
-
-	require.NoError(t, store.Create(ctx, mk("s1", domain.JobStatusSucceeded, base.Add(1*time.Minute))))
-	require.NoError(t, store.Create(ctx, mk("s2", domain.JobStatusSucceeded, base.Add(2*time.Minute))))
-	require.NoError(t, store.Create(ctx, mk("s3", domain.JobStatusFailed, base.Add(3*time.Minute))))
-	require.NoError(t, store.Create(ctx, mk("q1", domain.JobStatusQueued, time.Time{})))
-	require.NoError(t, store.Create(ctx, mk("r1", domain.JobStatusRunning, time.Time{})))
+	require.NoError(t, store.Create(ctx, seededJob("s1", domain.JobStatusSucceeded, base.Add(1*time.Minute))))
+	require.NoError(t, store.Create(ctx, seededJob("s2", domain.JobStatusSucceeded, base.Add(2*time.Minute))))
+	require.NoError(t, store.Create(ctx, seededJob("s3", domain.JobStatusFailed, base.Add(3*time.Minute))))
+	require.NoError(t, store.Create(ctx, seededJob("q1", domain.JobStatusQueued, time.Time{})))
+	require.NoError(t, store.Create(ctx, seededJob("r1", domain.JobStatusRunning, time.Time{})))
 
 	runner, err := domain.NewJobRunner(store, domain.NewOperationCatalog(), domain.RunnerConfig{
 		JobRetention: 24 * time.Hour,
@@ -410,6 +454,8 @@ func TestJobRunner_Sweep_WhenOverMax_ThenRemovesOldestFinishedOnly(t *testing.T)
 }
 
 func TestJobRunner_Sweep_WhenRunningAndQueuedExceedMax_ThenNeverRemovesThem(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	store := jobstore.NewMemory()
 	ctx := context.Background()
@@ -441,6 +487,8 @@ func TestJobRunner_Sweep_WhenRunningAndQueuedExceedMax_ThenNeverRemovesThem(t *t
 }
 
 func TestJobRunner_Operations_WhenEchoOkRegistered_ThenReported(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	executor := &fakeExecutor{output: "OK\n"}
 	runner, err := domain.NewJobRunner(
@@ -457,30 +505,9 @@ func TestJobRunner_Operations_WhenEchoOkRegistered_ThenReported(t *testing.T) {
 	assert.Contains(t, names, domain.EchoOkOperation)
 }
 
-func TestJobRunner_Start_WhenExitCodeMissingOrNonzero_ThenJobFails(t *testing.T) {
-	// Given
-	missing := domain.Operation{Name: "missing", Run: func(context.Context) (domain.Execution, error) {
-		return newFakeExecution("partial", nil, nil), nil
-	}}
-	nonzero := domain.Operation{Name: "nonzero", Run: operationExecution("failed", 3)}
-	runner, _ := newTestRunner(t, missing, nonzero)
-
-	// When
-	missingJob, err := runner.Start(context.Background(), "missing")
-	require.NoError(t, err)
-	nonzeroJob, err := runner.Start(context.Background(), "nonzero")
-	require.NoError(t, err)
-
-	// Then
-	gotMissing := waitForStatus(t, runner, missingJob.ID, domain.JobStatusFailed)
-	assert.Contains(t, gotMissing.Error, "without an exit code")
-	gotNonzero := waitForStatus(t, runner, nonzeroJob.ID, domain.JobStatusFailed)
-	assert.Contains(t, gotNonzero.Error, "code 3")
-	require.NotNil(t, gotNonzero.ExitCode)
-	assert.Equal(t, 3, *gotNonzero.ExitCode)
-}
-
 func TestJobRunner_ReadOutput_WhenMultipleCommandsShareLimit_ThenTruncatesWholeJob(t *testing.T) {
+	t.Parallel()
+
 	// Given
 	first := completedExecution("012345", 0)
 	second := completedExecution("6789abcdef", 0)
