@@ -9,15 +9,20 @@ schema: spec-driven
 #     Designs and tasks must cover Windows, macOS, and Linux
 #     Write all artifacts in Spanish
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always state what is out of scope
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+# Per-artifact rules
+rules:
+  proposal:
+    - Be concise.
+    - If the reason for a change can be described in a single phrase, that is sufficient.
+    - State each fact only once.
+    - Skip sections where there is nothing to say.
+    - Do not invent or assume reasons for changes. Ask the user instead.
+  design:
+    - Record only decisions that had a real alternative. For each, say what we chose, why, and what we give up.
+    - Don't restate the proposal or specs.
+    - Don't invent risks or goals to fill a template.
+    - Use terms from the domain, or those that are standard in computer science and software development.
+    - Write like a message to a teammate, in plain words and active voice.
 
 # Per-operation guidance (optional)
 # Add advisory guidance for how apply and archive work should be conducted.
