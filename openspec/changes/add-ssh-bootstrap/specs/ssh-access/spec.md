@@ -36,15 +36,15 @@
 
 #### Scenario: No credential before the fingerprint is confirmed
 - **WHEN** `habapm` reads the host key of a server without a pinned key
-- **THEN** that connection ends right after the key exchange, and neither a private key nor a password is sent to the server
+- **THEN** `habapm` ends that connection right after the key exchange and sends neither a private key nor a password to the server
 
 #### Scenario: No host key is presented
 - **WHEN** the connection that reads the host key fails before the server presents a key
 - **THEN** `habapm` reports that failure, asks no fingerprint question and pins nothing
 
 #### Scenario: The server does not accept the key before the fingerprint is asked
-- **WHEN** the server does not accept the private key and the fingerprint of the server has not been asked yet
-- **THEN** `habapm` still asks for the fingerprint, because no credential is sent before the key is confirmed; the confirmed key stays pinned and the refused key is handled only after the answer
+- **WHEN** the server does not accept the private key before `habapm` has asked for the fingerprint
+- **THEN** `habapm` still asks for the fingerprint, stores the key as pinned when the user confirms it, and only then reports that the server does not accept the key
 
 #### Scenario: User rejects the fingerprint
 - **WHEN** the user does not confirm the shown fingerprint
@@ -56,7 +56,7 @@
 
 ## ADDED Requirements
 
-### Requirement: A server is reached with its password once
+### Requirement: habapm uses the password once to install its key
 
 When `habapm agent deploy` connects with `habapm`'s own key and the server does not accept it, `habapm` SHALL ask for the password of the SSH user, add its public key to the authorized keys of that user on the server and connect again with the key. The deployment SHALL continue on the connection made with the key only. No other command SHALL ask for a password.
 
@@ -70,7 +70,7 @@ When `habapm agent deploy` connects with `habapm`'s own key and the server does 
 
 #### Scenario: Key is accepted after it was installed
 - **WHEN** `habapm` connects again after adding its public key
-- **THEN** the deployment continues on that connection and no password is asked again
+- **THEN** the deployment continues on that connection, and `habapm` does not ask for a password again
 
 #### Scenario: Key is still not accepted
 - **WHEN** the server does not accept the key on the connection that follows the installation
@@ -78,31 +78,31 @@ When `habapm agent deploy` connects with `habapm`'s own key and the server does 
 
 #### Scenario: Public key is already among the authorized keys
 - **WHEN** the authorized keys of the SSH user already contain `habapm`'s public key
-- **THEN** the file is left as it is
+- **THEN** `habapm` leaves the file as it is
 
 #### Scenario: Password refused
 - **WHEN** the server does not accept the password
-- **THEN** `habapm` asks again, three times at most, and then reports that the server did not accept the password; nothing is added to the server
+- **THEN** `habapm` asks again, three times at most, then reports that the server did not accept the password and adds nothing to the server
 
 #### Scenario: Server allows no password login
-- **WHEN** the server refuses the key and offers no password authentication for the SSH user
+- **WHEN** the server does not accept the key and offers no password authentication for the SSH user
 - **THEN** `habapm` reports that the server accepts neither the key nor a password login, asks for no password and changes nothing on the server
 
 #### Scenario: Password question canceled
-- **WHEN** the user interrupts the password question or closes its input
+- **WHEN** the user interrupts the password question or the input ends
 - **THEN** `habapm` stops at once, asks nothing more and changes nothing on the server
 
 #### Scenario: No terminal
 - **WHEN** the server does not accept the key and `habapm` has no terminal to ask in
-- **THEN** `habapm` reports that the key was not accepted and how to install it, asks nothing and changes nothing on the server
+- **THEN** `habapm` reports that the server does not accept the key and how to install it, asks nothing and changes nothing on the server
 
 #### Scenario: Key chosen by the user
 - **WHEN** `habapm agent deploy` connects with a key chosen with `--key` and the server does not accept it
-- **THEN** `habapm` reports that the key was not accepted, asks for no password and changes nothing on the server
+- **THEN** `habapm` reports that the server does not accept the key, asks for no password and changes nothing on the server
 
 #### Scenario: Other commands
 - **WHEN** a command other than `habapm agent deploy` connects to a server that does not accept the key
-- **THEN** `habapm` reports that the key was not accepted and asks for no password
+- **THEN** `habapm` reports that the server does not accept the key and asks for no password
 
 ### Requirement: The password is not kept
 
@@ -114,7 +114,7 @@ When `habapm agent deploy` connects with `habapm`'s own key and the server does 
 
 #### Scenario: Password is not a command-line option
 - **WHEN** `habapm agent deploy` is run with a `--password` option
-- **THEN** the command line is rejected as an unknown option and no connection is made
+- **THEN** `habapm` rejects the option as unknown and makes no connection
 
 #### Scenario: Password is written nowhere
 - **WHEN** a deployment that asked for the password has ended, with or without success
@@ -122,4 +122,4 @@ When `habapm agent deploy` connects with `habapm`'s own key and the server does 
 
 #### Scenario: Password is not used for sudo
 - **WHEN** `sudo` on the server asks for a password
-- **THEN** `habapm` reports that root or passwordless `sudo` access is required, as it does without the password
+- **THEN** `habapm` reports that root or passwordless `sudo` access is required, as before this change

@@ -9,6 +9,20 @@ schema: spec-driven
 #     Designs and tasks must cover Windows, macOS, and Linux
 #     Write all artifacts in Spanish
 
+context: |
+  Infra/deploy helper for a funny pet project.
+
+  Style: plain technical prose, like good internal documentation.
+  The reader is a developer who has not seen the discussion and is skimming.
+
+  - State the action directly: who does what to what.
+    No metaphors or personification: data does not "travel", clients do not "talk".
+  - Use one term per concept throughout the document. Do not swap in synonyms for variety.
+  - Do not invent words or compound adjectives.
+    Use terms from the domain, or those that are standard in computer science and software development.
+  - Do not explain the obvious, and add rationale only if it affects a decision.
+  - Write like a message to a teammate, in plain words and active voice.
+
 # Per-artifact rules
 rules:
   proposal:
@@ -20,9 +34,7 @@ rules:
   design:
     - Record only decisions that had a real alternative. For each, say what we chose, why, and what we give up.
     - Don't restate the proposal or specs.
-    - Don't invent risks or goals to fill a template.
-    - Use terms from the domain, or those that are standard in computer science and software development.
-    - Write like a message to a teammate, in plain words and active voice.
+    - Don't invent risks or goals just to fill a template.
 
 # Per-operation guidance (optional)
 # Add advisory guidance for how apply and archive work should be conducted.
