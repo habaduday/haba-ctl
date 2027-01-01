@@ -2,13 +2,13 @@
 
 ## Purpose
 
-Defines the SSH key pair that habapm generates and keeps for all of its servers, so that one public key can be installed on every server and chosen in a provider's panel before a server exists.
+Defines the SSH key pair that `habapm` generates and keeps for all of its servers, so that one public key can be installed on every server and chosen in a provider's panel before a server exists.
 
 ## ADDED Requirements
 
 ### Requirement: habapm keeps one key pair
 
-`habapm` SHALL keep one SSH key pair and use it for every server that is deployed without a key of the user's own. It SHALL generate the pair the first time it is needed and reuse it afterwards. The private key SHALL be kept in a file named `id_ed25519` in the directory of the server list, readable and writable by the current user only. `habapm` SHALL NOT replace an existing key file.
+`habapm` SHALL keep one SSH key pair and use it for every server that is deployed without a key of the user's own. It SHALL generate the pair the first time it is needed and reuse it afterwards. It SHALL keep the private key in a file named `id_ed25519` in the directory of the server list, readable and writable by the current user only. `habapm` SHALL NOT replace an existing key file.
 
 #### Scenario: Key pair does not exist yet
 - **WHEN** `habapm` needs its key pair and the key file does not exist
@@ -40,15 +40,15 @@ Defines the SSH key pair that habapm generates and keeps for all of its servers,
 
 #### Scenario: Key pair exists
 - **WHEN** the user runs `habapm key show` and the key pair exists
-- **THEN** the public key is printed as one line and no new key is generated
+- **THEN** `habapm` prints the public key as one line and generates no new key
 
 #### Scenario: Key pair does not exist yet
 - **WHEN** the user runs `habapm key show` and the key pair does not exist yet
 - **THEN** `habapm` generates the pair and prints its public key
 
-#### Scenario: Shown key is the key habapm signs in with
+#### Scenario: Shown key is the key habapm authenticates with
 - **WHEN** the printed public key is installed on a server as an authorized key
-- **THEN** a deployment to that server without a key of the user's own signs in with the key pair and asks for no password
+- **THEN** a deployment to that server without a key of the user's own authenticates with the key pair and asks for no password
 
 #### Scenario: Private key is not shown
 - **WHEN** `habapm key show` prints the public key

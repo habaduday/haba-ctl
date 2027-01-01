@@ -4,7 +4,7 @@
 
 ### Requirement: habapm keeps a list of servers
 
-Each entry in the server list SHALL have a name that is unique in the list and SHALL record the address, the SSH port, the SSH user and the path of the SSH private key. The key is either one the user chose or `habapm`'s own key; an entry records the path of `habapm`'s own key when the user chose none.
+Each entry in the server list SHALL have a name that is unique in the list and SHALL record the address, the SSH port, the SSH user and the path of the SSH private key. The key is either one the user chose or `habapm`'s own key; an entry records the path of `habapm`'s own key when the user chose no key.
 
 #### Scenario: Empty list
 - **WHEN** no server has been added yet
