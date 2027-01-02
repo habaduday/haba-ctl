@@ -15,6 +15,7 @@ import (
 	"github.com/habaduday/haba-ctl/internal/application/agentclient"
 	"github.com/habaduday/haba-ctl/internal/application/agentclient/gen"
 	"github.com/habaduday/haba-ctl/internal/domain"
+	"github.com/habaduday/haba-ctl/internal/infrastructure/sshx"
 )
 
 // cancelGrace is how long exec waits for the job to stop after asking the
@@ -36,6 +37,10 @@ func withAgent(ctx context.Context, cmd *cobra.Command, opts Options, newInvento
 
 	sess, err := openSession(ctx, cmd, opts, inv, server)
 	if err != nil {
+		if errors.Is(err, sshx.ErrKeyNotAccepted) {
+			return fmt.Errorf("%s: %w; deploy the agent again to install the key on the server: habapm agent deploy %s", server.Name, err, server.Name)
+		}
+
 		return fmt.Errorf("%s: %w", server.Name, err)
 	}
 	defer func() { _ = sess.Close() }()

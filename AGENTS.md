@@ -262,10 +262,10 @@ func runCommand(t *testing.T, executor *command.Executor, argv ...string) (strin
 - `cmd/habapm/` - habapm (process manager) entry point: runs the command tree that `internal/application/cli` builds and prints the command errors
 - `cmd/habapa/` - habapa (process agent) entry point: configuration, server, graceful shutdown
 - `internal/` - Private application code
-- `internal/domain/` - Domain models, errors, services, repository interfaces, job runner, operations catalog, server entry model
+- `internal/domain/` - Domain models, errors, services, repository interfaces, key store interface, job runner, operations catalog, server entry model
 - `internal/application/api/` - ogen-generated HTTP layer, handlers, security handler, and router
 - `internal/application/api/gen/` - ogen-generated server code
-- `internal/application/cli/` - habapm command tree: server list, agent deploy, agent exec, agent status, agent forget-key
+- `internal/application/cli/` - habapm command tree: server list, agent deploy with the password bootstrap, agent exec, agent status, agent forget-key, key show
 - `internal/application/agentclient/` - ogen-generated agent client, SSH-tunnelled transport, operation table, job waiting
 - `internal/application/agentclient/gen/` - ogen-generated client code
 - `internal/application/deploy/` - deployment steps that install the agent on a server
@@ -273,6 +273,7 @@ func runCommand(t *testing.T, executor *command.Executor, argv ...string) (strin
 - `internal/agentbin/gen/` - generator that builds and compresses the agent binaries
 - `internal/infrastructure/command/` - Local command executor
 - `internal/infrastructure/inventory/` - JSON file server inventory
+- `internal/infrastructure/keypair/` - The SSH key pair of habapm, kept next to the server list
 - `internal/infrastructure/jobstore/` - In-memory job store
 - `internal/infrastructure/sshx/` - SSH connections with host-key pinning, command runner, file upload
 - `internal/infrastructure/sshx/sshxtest/` - In-process SSH server for tests

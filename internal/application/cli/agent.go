@@ -38,14 +38,14 @@ type Session struct {
 
 // newAgentCommand returns the group of commands that work with an agent
 // installed on a server.
-func newAgentCommand(opts Options, newInventory func() (domain.Inventory, error)) *cobra.Command {
+func newAgentCommand(opts Options, newInventory func() (domain.Inventory, error), newKeyStore func() (domain.KeyStore, error)) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "agent",
 		Short: "Work with the agent installed on a server",
 	}
 
 	cmd.AddCommand(
-		newAgentDeployCommand(opts, newInventory),
+		newAgentDeployCommand(opts, newInventory, newKeyStore),
 		newAgentExecCommand(opts, newInventory),
 		newAgentStatusCommand(opts, newInventory),
 		newAgentForgetKeyCommand(newInventory),
@@ -65,7 +65,7 @@ type deploySettings struct {
 
 // newAgentDeployCommand returns the command that installs or upgrades the
 // agent on a server over SSH.
-func newAgentDeployCommand(opts Options, newInventory func() (domain.Inventory, error)) *cobra.Command {
+func newAgentDeployCommand(opts Options, newInventory func() (domain.Inventory, error), newKeyStore func() (domain.KeyStore, error)) *cobra.Command {
 	var s deploySettings
 
 	cmd := &cobra.Command{
@@ -77,7 +77,7 @@ func newAgentDeployCommand(opts Options, newInventory func() (domain.Inventory, 
 				s.name = args[0]
 			}
 
-			return runAgentDeploy(cmd.Context(), cmd, opts, newInventory, s)
+			return runAgentDeploy(cmd.Context(), cmd, opts, newInventory, newKeyStore, s)
 		},
 	}
 
@@ -92,18 +92,23 @@ func newAgentDeployCommand(opts Options, newInventory func() (domain.Inventory, 
 // runAgentDeploy resolves the server, opens a verified connection and runs
 // the deployment. A failure carries the server's name. The interrupt key
 // cancels the command in progress and stops the deployment.
-func runAgentDeploy(ctx context.Context, cmd *cobra.Command, opts Options, newInventory func() (domain.Inventory, error), s deploySettings) error {
+func runAgentDeploy(ctx context.Context, cmd *cobra.Command, opts Options, newInventory func() (domain.Inventory, error), newKeyStore func() (domain.KeyStore, error), s deploySettings) error {
 	inv, err := newInventory()
 	if err != nil {
 		return err
 	}
 
-	server, err := resolveDeployServer(ctx, inv, s)
+	store, err := newKeyStore()
 	if err != nil {
 		return err
 	}
 
-	sess, err := openSession(ctx, cmd, opts, inv, server)
+	server, err := resolveDeployServer(ctx, inv, s, store.Path())
+	if err != nil {
+		return err
+	}
+
+	sess, err := openDeploySession(ctx, cmd, opts, inv, server, store)
 	if err != nil {
 		return fmt.Errorf("deploy to %s failed: %w", server.Name, err)
 	}
@@ -145,10 +150,50 @@ func runAgentDeploy(ctx context.Context, cmd *cobra.Command, opts Options, newIn
 	return nil
 }
 
-// openSession opens a verified connection to the server. The pinned key is
-// stored as soon as the user confirms it, so that the rest of the command
-// and later commands connect without asking again.
+// openSession opens a verified connection to the server without the
+// bootstrap, so that the commands that only talk to the installed agent
+// change nothing on the server. The pinned key is stored as soon as the user
+// confirms it, so that the rest of the command and later commands connect
+// without asking again.
 func openSession(ctx context.Context, cmd *cobra.Command, opts Options, inv domain.Inventory, server domain.Server) (*Session, error) {
+	return openVerifiedSession(ctx, cmd, opts, inv, server, nil)
+}
+
+// openDeploySession opens a verified connection to the server and enables
+// the bootstrap when the deployment uses the key of habapm and there is a
+// prompt to ask in. The public key line is read before the connection, so
+// that a missing pair is generated before habapm connects.
+func openDeploySession(ctx context.Context, cmd *cobra.Command, opts Options, inv domain.Inventory, server domain.Server, store domain.KeyStore) (*Session, error) {
+	prompt := opts.Prompt
+	if prompt == nil {
+		prompt = interactivePrompt(cmd)
+	}
+
+	var bootstrap *sshx.Bootstrap
+	if server.KeyPath == store.Path() && prompt != nil {
+		line, err := publicKeyLineWithNotice(cmd, store)
+		if err != nil {
+			return nil, err
+		}
+
+		passwordPrompt := opts.PasswordPrompt
+		if passwordPrompt == nil {
+			passwordPrompt = terminalPasswordPrompt{out: cmd.ErrOrStderr()}
+		}
+
+		bootstrap = &sshx.Bootstrap{
+			Password:      passwordPrompt,
+			PublicKeyLine: line,
+			Notices:       cmd.ErrOrStderr(),
+		}
+	}
+
+	return openVerifiedSession(ctx, cmd, opts, inv, server, bootstrap)
+}
+
+// openVerifiedSession opens a verified connection to the server with the
+// given bootstrap.
+func openVerifiedSession(ctx context.Context, cmd *cobra.Command, opts Options, inv domain.Inventory, server domain.Server, bootstrap *sshx.Bootstrap) (*Session, error) {
 	save := func(pinnedKey string) error {
 		server.PinnedKey = pinnedKey
 		if err := persistServer(ctx, inv, server); err != nil {
@@ -168,7 +213,7 @@ func openSession(ctx context.Context, cmd *cobra.Command, opts Options, inv doma
 		open = defaultNewSession
 	}
 
-	return open(ctx, server, save, prompt)
+	return open(ctx, server, save, prompt, bootstrap)
 }
 
 // persistServer saves what habapm knows about the server: an entry that is
@@ -188,9 +233,9 @@ func persistServer(ctx context.Context, inv domain.Inventory, server domain.Serv
 // resolveDeployServer returns the server entry to deploy to. A known name
 // uses the stored entry; an unknown name builds a new entry from the command
 // line settings and returns it unsaved, because it enters the list once its
-// host key has been confirmed. Without a name, the single stored server is
-// used.
-func resolveDeployServer(ctx context.Context, inv domain.Inventory, s deploySettings) (domain.Server, error) {
+// host key has been confirmed. A new entry without --key records the path of
+// the key pair of habapm. Without a name, the single stored server is used.
+func resolveDeployServer(ctx context.Context, inv domain.Inventory, s deploySettings, ownKeyPath string) (domain.Server, error) {
 	if s.name == "" {
 		return ResolveServer(ctx, inv, "")
 	}
@@ -199,7 +244,7 @@ func resolveDeployServer(ctx context.Context, inv domain.Inventory, s deploySett
 	if err == nil {
 		if s.addr != "" || s.user != "" || s.keyPath != "" {
 			return domain.Server{}, fmt.Errorf(
-				"%s is already in the server list as %s@%s and is deployed with its stored settings; omit --addr, --user and --key, or remove the server first with 'habapm server remove %s'",
+				"%s is already in the server list as %s@%s and is deployed with its stored settings; omit --addr and --user, or remove the server first with 'habapm server remove %s'",
 				s.name, server.User, net.JoinHostPort(server.Address, strconv.Itoa(server.Port)), s.name)
 		}
 
@@ -209,8 +254,8 @@ func resolveDeployServer(ctx context.Context, inv domain.Inventory, s deploySett
 		return domain.Server{}, err
 	}
 
-	if s.addr == "" || s.user == "" || s.keyPath == "" {
-		return domain.Server{}, fmt.Errorf("%w: pass --addr, --user and --key to deploy to a new server", domain.ErrServerNotFound)
+	if s.addr == "" || s.user == "" {
+		return domain.Server{}, fmt.Errorf("%w: pass --addr and --user to deploy to a new server", domain.ErrServerNotFound)
 	}
 
 	host, port, err := splitAddress(s.addr)
@@ -218,12 +263,17 @@ func resolveDeployServer(ctx context.Context, inv domain.Inventory, s deploySett
 		return domain.Server{}, err
 	}
 
+	keyPath := s.keyPath
+	if keyPath == "" {
+		keyPath = ownKeyPath
+	}
+
 	return domain.Server{
 		Name:    s.name,
 		Address: host,
 		Port:    port,
 		User:    s.user,
-		KeyPath: s.keyPath,
+		KeyPath: keyPath,
 	}, nil
 }
 
@@ -248,12 +298,14 @@ func splitAddress(addr string) (string, int, error) {
 }
 
 // defaultNewSession opens a verified SSH connection to the server and binds
-// the agent client to it.
-func defaultNewSession(ctx context.Context, server domain.Server, save func(pinnedKey string) error, prompt sshx.FingerprintPrompt) (*Session, error) {
+// the agent client to it. The bootstrap, when given, installs the public key
+// with the user's password on the same connection.
+func defaultNewSession(ctx context.Context, server domain.Server, save func(pinnedKey string) error, prompt sshx.FingerprintPrompt, bootstrap *sshx.Bootstrap) (*Session, error) {
 	client, err := sshx.Connect(ctx, sshx.Options{
-		Server: server,
-		Prompt: prompt,
-		Save:   save,
+		Server:    server,
+		Prompt:    prompt,
+		Save:      save,
+		Bootstrap: bootstrap,
 	})
 	if err != nil {
 		return nil, err

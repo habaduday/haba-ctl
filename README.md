@@ -38,8 +38,10 @@ The plain `make build` and `make generate` do not build the agent for other arch
 `habapm` keeps a list of servers in the user's configuration directory. A server is added by deploying to it:
 
 ```sh
-./bin/habapm agent deploy proxy-1 --addr 192.0.2.10 --user root --key ~/.ssh/id_ed25519
+./bin/habapm agent deploy proxy-1 --addr 192.0.2.10 --user root
 ```
+
+Without `--key` the deployment uses the key pair of `habapm` itself (see below); `--key` selects a private key of the user's own instead.
 
 On the first connection `habapm` shows the server's host key fingerprint and asks for confirmation. The deployment installs the agent as a systemd service, generates an API token for it and checks that the agent works by running the `echo_ok` operation. Running the same command again upgrades the agent and keeps the token.
 
@@ -52,13 +54,27 @@ Every later command addresses the server by name; when only one server is config
 ./bin/habapm server remove proxy-1
 ```
 
-The connection flags `--addr`, `--user` and `--key` are for a server that is not in the list yet; a server that is already configured is deployed with its stored settings.
+The connection flags `--addr` and `--user` are for a server that is not in the list yet; a server that is already configured is deployed with its stored settings.
 
 When the agent version differs from the `habapm` version, the command fails; `--allow-version-mismatch` runs it anyway. After the server was rebuilt and its host key changed, forget the pinned key so the next connection asks for confirmation again:
 
 ```sh
 ./bin/habapm agent forget-key proxy-1
 ```
+
+## The key pair of habapm
+
+`habapm` keeps its own SSH key pair next to the server list and uses it for every server that is deployed without a key of the user's own. The private key is `id_ed25519` in the directory of the server list, readable by the user only; an existing file is never replaced. The command prints the public key for a provider's panel, so that the key can be chosen when a server is created:
+
+```sh
+./bin/habapm key show
+```
+
+## Deploying to a server that has only a password
+
+A fresh server often comes with nothing but a root password. When `habapm agent deploy` runs without `--key` in a terminal and the server does not accept the key of `habapm` yet, it asks for the password of the SSH user, adds its public key to the authorized keys of that user and connects again with the key. The question comes after the fingerprint has been confirmed, so the password only goes to a server the user accepted. A refused password is asked again, three times at most. Only `agent deploy` asks for a password; the other commands report a key the server does not accept and point to `agent deploy`.
+
+The password is read from the terminal with the echo turned off and is not kept: it is not a command-line option, `habapm` writes it nowhere, and it is used for nothing but that one authentication. Without a terminal nothing can be asked, so `habapm` reports the refused key and how to install it instead.
 
 ## End-to-end tests
 

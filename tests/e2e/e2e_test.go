@@ -265,9 +265,18 @@ func runHabapm(args ...string) (string, string, int) {
 	return stdout.String(), stderr.String(), exitCodeOf(err)
 }
 
-// runHabapmPTY runs bin/habapm in a pseudo-terminal and types the input as
-// soon as the fingerprint prompt appears.
-func runHabapmPTY(t *testing.T, input string, args ...string) (string, int) {
+// ptyAnswer is one question the terminal answers: when the marker appears in
+// the output, the answer is typed.
+type ptyAnswer struct {
+	marker string
+	answer string
+	done   bool
+}
+
+// runHabapmPTYAnswers runs bin/habapm in a pseudo-terminal and types each
+// answer as soon as its marker appears in the output. The answers fire in
+// order, one per pass, so a marker that repeats asks for the next answer.
+func runHabapmPTYAnswers(t *testing.T, answers []ptyAnswer, args ...string) (string, int) {
 	t.Helper()
 
 	cmd := exec.Command(habapmBin, args...)
@@ -278,14 +287,19 @@ func runHabapmPTY(t *testing.T, input string, args ...string) (string, int) {
 
 	var out bytes.Buffer
 	buf := make([]byte, 4096)
-	answered := false
 	for {
 		n, readErr := session.Read(buf)
 		if n > 0 {
 			out.Write(buf[:n])
-			if !answered && strings.Contains(out.String(), "[y/N]") {
-				_, _ = session.Write([]byte(input))
-				answered = true
+			for i := range answers {
+				if answers[i].done {
+					continue
+				}
+				if strings.Contains(out.String(), answers[i].marker) {
+					answers[i].done = true
+					_, _ = session.Write([]byte(answers[i].answer))
+					break
+				}
 			}
 		}
 		if readErr != nil {
@@ -298,6 +312,14 @@ func runHabapmPTY(t *testing.T, input string, args ...string) (string, int) {
 	code := exitCodeOf(cmd.Wait())
 
 	return out.String(), code
+}
+
+// runHabapmPTY runs bin/habapm in a pseudo-terminal and types the input as
+// soon as the fingerprint prompt appears.
+func runHabapmPTY(t *testing.T, input string, args ...string) (string, int) {
+	t.Helper()
+
+	return runHabapmPTYAnswers(t, []ptyAnswer{{marker: "[y/N]", answer: input}}, args...)
 }
 
 // execServer runs a command on the server through docker compose exec, so
@@ -328,6 +350,32 @@ func rebuildServer(t *testing.T) {
 
 	compose(t, "down", "--volumes", "--remove-orphans")
 	compose(t, "up", "-d", "--wait")
+}
+
+// e2ePassword is the root password of the password state.
+const e2ePassword = "e2e-password"
+
+// toPasswordState switches the running server to a fresh VPS with a root
+// password and no key: password login is allowed and the authorized key is
+// removed. Every test that switches the server restores the key state when
+// it ends.
+func toPasswordState(t *testing.T) {
+	t.Helper()
+
+	_, code := execServer(t, "echo 'root:"+e2ePassword+"' | chpasswd")
+	require.Equal(t, 0, code)
+	_, code = execServer(t, "printf 'PermitRootLogin yes\\n' > /etc/ssh/sshd_config.d/root.conf && rm -f /root/.ssh/authorized_keys && systemctl restart ssh")
+	require.Equal(t, 0, code)
+}
+
+// toKeyState switches the running server back to the key state the stack
+// starts in: root signs in with the key of the run and never with a
+// password.
+func toKeyState(t *testing.T) {
+	t.Helper()
+
+	_, code := execServer(t, "printf 'PermitRootLogin prohibit-password\\n' > /etc/ssh/sshd_config.d/root.conf && mkdir -p /root/.ssh && chmod 700 /root/.ssh && printf '%s\\n' \"$E2E_SSH_PUBKEY\" > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && systemctl restart ssh")
+	require.Equal(t, 0, code)
 }
 
 // restartServer reboots the server: the container and its file system are

@@ -145,6 +145,32 @@ func TestClient_Run_HandlesUserPrivileges(t *testing.T) {
 		require.ErrorIs(t, err, sshx.ErrRootAccessRequired)
 		assert.ErrorContains(t, err, "root or passwordless sudo access is required")
 	})
+
+	t.Run("when_a_command_of_a_non_root_user_runs_as_the_user_then_it_has_no_sudo_prefix_while_others_keep_it", func(t *testing.T) {
+		t.Parallel()
+
+		// Given a handler that records every command it receives
+		var seen []string
+		record := func(ctx context.Context, user, command string, stdin io.Reader, stdout, stderr io.Writer) sshxtest.Result {
+			seen = append(seen, command)
+
+			return sshxtest.ExecSession(ctx, user, strings.TrimPrefix(command, privilegePrefix), stdin, stdout, stderr)
+		}
+		s := sshxtest.New(t, record)
+		client := connectTest(t, s, "deploy")
+
+		// When the installation command runs as the user and another command
+		// runs raised
+		_, userErr := client.RunAsUser(context.Background(), []string{"echo", "as the user"})
+		_, raisedErr := client.Run(context.Background(), []string{"echo", "raised"})
+
+		// Then
+		require.NoError(t, userErr)
+		require.NoError(t, raisedErr)
+		require.Len(t, seen, 2)
+		assert.Equal(t, "'echo' 'as the user'", seen[0], "the installation command must run as the user, without sudo")
+		assert.True(t, strings.HasPrefix(seen[1], privilegePrefix), "every other command must still be raised with sudo")
+	})
 }
 
 func TestClient_Run_WhenCommandEndsBySignal_ThenErrorNamesTheSignal(t *testing.T) {

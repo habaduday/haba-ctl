@@ -18,16 +18,24 @@ type Options struct {
 	// with. When nil, the default JSON file inventory under the user's
 	// configuration directory is used.
 	NewInventory func() (domain.Inventory, error)
+	// NewKeyStore builds the store of the key pair of habapm. When nil, the
+	// pair is kept in the directory of the server list at the default
+	// location.
+	NewKeyStore func() (domain.KeyStore, error)
 	// NewSession opens a verified connection to the server and binds the
 	// agent client to it. The save callback stores the pinned host key when
-	// the prompt confirmed it. When nil, a real SSH connection is opened,
-	// asking for the fingerprint on the standard input when it is a
-	// terminal.
-	NewSession func(ctx context.Context, server domain.Server, save func(pinnedKey string) error, prompt sshx.FingerprintPrompt) (*Session, error)
+	// the prompt confirmed it, and the bootstrap, when it is not nil,
+	// installs the public key with the user's password. When nil, a real SSH
+	// connection is opened, asking for the fingerprint on the standard input
+	// when it is a terminal.
+	NewSession func(ctx context.Context, server domain.Server, save func(pinnedKey string) error, prompt sshx.FingerprintPrompt, bootstrap *sshx.Bootstrap) (*Session, error)
 	// Prompt answers the fingerprint confirmation of a server without a
 	// pinned key. When nil, the standard input is asked when it is a
 	// terminal.
 	Prompt sshx.FingerprintPrompt
+	// PasswordPrompt asks for the password of the SSH user when the
+	// bootstrap installs the key. When nil, the terminal is asked.
+	PasswordPrompt sshx.PasswordPrompt
 }
 
 // NewRootCommand builds the habapm command tree. Commands write their output
@@ -39,6 +47,11 @@ func NewRootCommand(opts Options) *cobra.Command {
 		newInventory = defaultInventory
 	}
 
+	newKeyStore := opts.NewKeyStore
+	if newKeyStore == nil {
+		newKeyStore = defaultKeyStore
+	}
+
 	root := &cobra.Command{
 		Use:           "habapm",
 		Short:         "Manager for habapa agents on remote servers",
@@ -48,8 +61,9 @@ func NewRootCommand(opts Options) *cobra.Command {
 	root.SetVersionTemplate("habapm version {{.Version}}\n")
 
 	root.AddCommand(
-		newAgentCommand(opts, newInventory),
+		newAgentCommand(opts, newInventory, newKeyStore),
 		newServerCommand(newInventory),
+		newKeyCommand(newKeyStore),
 	)
 
 	return root

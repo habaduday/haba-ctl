@@ -96,6 +96,34 @@ func ExecSession(ctx context.Context, _, command string, stdin io.Reader, stdout
 	return res
 }
 
+// Option is one optional setting of the test server.
+type Option func(*options)
+
+// options gather the optional password settings of the server. Both methods
+// model the same password of one user.
+type options struct {
+	passwordUser        string
+	password            string
+	interactiveUser     string
+	interactivePassword string
+}
+
+// WithPassword lets the user log in with the password method.
+func WithPassword(user, password string) Option {
+	return func(o *options) {
+		o.passwordUser, o.password = user, password
+	}
+}
+
+// WithKeyboardInteractive lets the user log in through the
+// keyboard-interactive method, which asks one question with no echo and
+// accepts the given password as the answer.
+func WithKeyboardInteractive(user, password string) Option {
+	return func(o *options) {
+		o.interactiveUser, o.interactivePassword = user, password
+	}
+}
+
 // Server is an in-process SSH server. It authenticates one generated client
 // key, presents a generated host key, executes commands with a session
 // function and relays direct-tcpip channels.
@@ -108,22 +136,40 @@ type Server struct {
 	wg            sync.WaitGroup
 	execMu        sync.Mutex
 	execRequests  int
+	authMu        sync.Mutex
+	authAttempts  int
+	passwordHits  int
 }
 
 // New starts a server and stops it when the test ends. When handler is nil,
-// commands run with the local shell.
-func New(tb testing.TB, handler SessionFunc) *Server {
+// commands run with the local shell. The options add password methods beside
+// the generated client key.
+func New(tb testing.TB, handler SessionFunc, opts ...Option) *Server {
 	tb.Helper()
 
 	if handler == nil {
 		handler = ExecSession
 	}
 
+	var settings options
+	for _, opt := range opts {
+		opt(&settings)
+	}
+
 	hostSigner, _ := keyPair(tb)
 	clientSigner, clientKeyPath := keyPair(tb)
 
+	s := &Server{
+		clientKeyPath: clientKeyPath,
+		hostKeyPub:    hostSigner.PublicKey(),
+	}
+
 	config := &gossh.ServerConfig{
 		PublicKeyCallback: func(_ gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
+			s.authMu.Lock()
+			s.authAttempts++
+			s.authMu.Unlock()
+
 			if bytes.Equal(key.Marshal(), clientSigner.PublicKey().Marshal()) {
 				return &gossh.Permissions{}, nil
 			}
@@ -131,6 +177,40 @@ func New(tb testing.TB, handler SessionFunc) *Server {
 			return nil, fmt.Errorf("unknown public key")
 		},
 	}
+
+	if settings.passwordUser != "" {
+		config.PasswordCallback = func(meta gossh.ConnMetadata, password []byte) (*gossh.Permissions, error) {
+			s.authMu.Lock()
+			s.passwordHits++
+			s.authMu.Unlock()
+
+			if meta.User() == settings.passwordUser && string(password) == settings.password {
+				return &gossh.Permissions{}, nil
+			}
+
+			return nil, fmt.Errorf("wrong password")
+		}
+	}
+
+	if settings.interactiveUser != "" {
+		config.KeyboardInteractiveCallback = func(meta gossh.ConnMetadata, challenge gossh.KeyboardInteractiveChallenge) (*gossh.Permissions, error) {
+			answers, err := challenge(meta.User(), "", []string{"Password: "}, []bool{false})
+			if err != nil {
+				return nil, err
+			}
+
+			s.authMu.Lock()
+			s.passwordHits++
+			s.authMu.Unlock()
+
+			if meta.User() == settings.interactiveUser && len(answers) == 1 && answers[0] == settings.interactivePassword {
+				return &gossh.Permissions{}, nil
+			}
+
+			return nil, fmt.Errorf("wrong password")
+		}
+	}
+
 	config.AddHostKey(hostSigner)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -138,13 +218,9 @@ func New(tb testing.TB, handler SessionFunc) *Server {
 		tb.Fatalf("sshxtest: failed to listen: %v", err)
 	}
 
-	s := &Server{
-		listener:      listener,
-		config:        config,
-		handler:       handler,
-		clientKeyPath: clientKeyPath,
-		hostKeyPub:    hostSigner.PublicKey(),
-	}
+	s.listener = listener
+	s.config = config
+	s.handler = handler
 	s.wg.Add(1)
 	go s.serve()
 
@@ -160,6 +236,11 @@ func New(tb testing.TB, handler SessionFunc) *Server {
 // stores for pinning.
 func (s *Server) HostKeyLine() string {
 	return strings.TrimSpace(string(gossh.MarshalAuthorizedKey(s.hostKeyPub)))
+}
+
+// HostKey returns the host key of the server.
+func (s *Server) HostKey() gossh.PublicKey {
+	return s.hostKeyPub
 }
 
 // ClientKeyFile returns the path of the private key the server accepts.
@@ -183,6 +264,25 @@ func (s *Server) ExecCount() int {
 	defer s.execMu.Unlock()
 
 	return s.execRequests
+}
+
+// AuthAttempts reports how many public-key authentication attempts the
+// server has received. A probe connection that sends no credential never
+// increments it.
+func (s *Server) AuthAttempts() int {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+
+	return s.authAttempts
+}
+
+// PasswordSubmissions reports how many passwords the server has checked,
+// through the password method and through keyboard-interactive together.
+func (s *Server) PasswordSubmissions() int {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+
+	return s.passwordHits
 }
 
 // Dial opens a verified SSH client connection to the server as the given
