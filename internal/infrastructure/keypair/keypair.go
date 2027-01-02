@@ -22,9 +22,8 @@ import (
 const keyFile = "id_ed25519"
 
 const (
-	// keyPerm restricts the private key file to the current user.
-	keyPerm = 0o600
-	// dirPerm restricts the directory that holds it to the current user.
+	// dirPerm restricts the directory that holds the private key to the
+	// current user.
 	dirPerm = 0o700
 )
 
