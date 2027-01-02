@@ -74,9 +74,10 @@ func (s *Store) load() {
 }
 
 // readOrCreate returns the signer of the private key at path, generating the
-// key pair when the file does not exist yet. The file is created exclusively,
-// so of several stores that generate at once the one that created the file
-// wins and the others read the key it wrote.
+// key pair when the file does not exist yet. The name is published
+// exclusively together with its content, so of several stores that generate
+// at once the one that published the file wins and the others read the key
+// it wrote.
 func readOrCreate(path string) (gossh.Signer, error) {
 	for {
 		signer, readErr := readKey(path)
@@ -115,12 +116,16 @@ func readKey(path string) (gossh.Signer, error) {
 	return signer, nil
 }
 
-// generate creates a new ed25519 pair and writes the private key in the
-// OpenSSH format to a new file at path. The directory is created when it is
-// missing, as the server list creates its own. The file is created with an
-// exclusive create and mode 0600; when the file exists, nothing is written.
+// generate creates a new ed25519 pair and publishes the private key at path
+// in the OpenSSH format. The key is written to a temporary file in the same
+// directory and then linked to its name: a name that appears only together
+// with its full content cannot be read half-written, and a link never
+// replaces an existing file, so the pair is never replaced. Of several
+// stores that generate at once, the one whose link wins publishes the key
+// and the others read the complete file it wrote.
 func generate(path string) (gossh.Signer, error) {
-	if err := os.MkdirAll(filepath.Dir(path), dirPerm); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return nil, fmt.Errorf("failed to create the key directory: %w", err)
 	}
 
@@ -131,20 +136,31 @@ func generate(path string) (gossh.Signer, error) {
 
 	block, err := gossh.MarshalPrivateKey(priv, "")
 	if err != nil {
-		return nil, fmt.Errorf("failed to encode the private key %s: %w", path, err)
+		return nil, fmt.Errorf("failed to encode the private key: %w", err)
 	}
 
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, keyPerm)
+	tmp, err := os.CreateTemp(dir, keyFile+".*.tmp")
 	if err != nil {
-		return nil, err // os.ErrExist is handled by the caller.
+		return nil, fmt.Errorf("failed to create a temporary file for the private key: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath) // Does nothing once the name was linked.
+
+	// CreateTemp makes the file readable by the current user only.
+	if _, err := tmp.Write(pem.EncodeToMemory(block)); err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("failed to write the private key: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, fmt.Errorf("failed to write the private key: %w", err)
 	}
 
-	if _, err := file.Write(pem.EncodeToMemory(block)); err != nil {
-		_ = file.Close()
-		return nil, fmt.Errorf("failed to write the private key %s: %w", path, err)
-	}
-	if err := file.Close(); err != nil {
-		return nil, fmt.Errorf("failed to write the private key %s: %w", path, err)
+	if err := os.Link(tmpPath, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, os.ErrExist // Handled by the caller.
+		}
+
+		return nil, fmt.Errorf("failed to publish the private key %s: %w", path, err)
 	}
 
 	signer, err := gossh.NewSignerFromKey(priv)
