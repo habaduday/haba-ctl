@@ -23,14 +23,20 @@ import (
 const privilegePrefix = "env LC_ALL=C sudo -n -- "
 
 // fakePrompt is a fingerprint prompt that answers with a canned value and
-// records what it was asked.
+// records what it was asked. onConfirm, when set, runs when the question is
+// asked, so that a test can inspect the server at the moment of the question.
 type fakePrompt struct {
 	answer       bool
+	onConfirm    func()
 	hosts        []string
 	fingerprints []string
 }
 
 func (p *fakePrompt) Confirm(host, fingerprint string) (bool, error) {
+	if p.onConfirm != nil {
+		p.onConfirm()
+	}
+
 	p.hosts = append(p.hosts, host)
 	p.fingerprints = append(p.fingerprints, fingerprint)
 
@@ -116,6 +122,29 @@ func parseHostKey(t *testing.T, s *sshxtest.Server) gossh.PublicKey {
 	require.NoError(t, err)
 
 	return key
+}
+
+// closingListener returns the port of a listener on 127.0.0.1 that accepts
+// connections and closes them at once, so that an SSH handshake fails before
+// the server presents a host key. The listener is closed when the test ends.
+func closingListener(t *testing.T) int {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	return listener.Addr().(*net.TCPAddr).Port
 }
 
 func TestConnect_VerifiesTheHostKey(t *testing.T) {
@@ -266,16 +295,39 @@ func TestConnect_VerifiesTheHostKey(t *testing.T) {
 		assert.ErrorIs(t, err, saveErr)
 	})
 
-	t.Run("when_the_key_is_not_accepted_on_an_unpinned_server_then_no_prompt_is_shown_and_nothing_is_pinned", func(t *testing.T) {
+	t.Run("when_the_server_is_unpinned_then_no_authentication_attempt_precedes_the_fingerprint_question", func(t *testing.T) {
 		t.Parallel()
 
-		// Given a server that accepts only its own client key, and an entry that
-		// presents the client key of a second server, so that the handshake
-		// fails after the host key was exchanged
+		// Given
 		s := sshxtest.New(t, nil)
-		other := sshxtest.New(t, nil)
 		entry := serverEntry(t, s, "root")
-		entry.KeyPath = other.ClientKeyFile()
+		var attemptsAtQuestion int
+		prompt := &fakePrompt{
+			answer:    true,
+			onConfirm: func() { attemptsAtQuestion = s.AuthAttempts() },
+		}
+
+		// When
+		client, err := sshx.Connect(context.Background(), sshx.Options{
+			Server: entry,
+			Prompt: prompt,
+			Save:   func(pinnedKey string) error { return nil },
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close() })
+
+		// Then
+		assert.Zero(t, attemptsAtQuestion, "the probe must send no credential before the fingerprint question")
+		assert.Equal(t, 1, s.AuthAttempts(), "only the verified connection after the confirmation authenticates")
+	})
+
+	t.Run("when_the_server_presents_no_key_then_the_failure_is_reported_without_a_question_and_nothing_is_pinned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given
+		s := sshxtest.New(t, nil)
+		entry := serverEntry(t, s, "root")
+		entry.Port = closingListener(t)
 		saveCalled := false
 		prompt := &fakePrompt{answer: true}
 
@@ -290,8 +342,37 @@ func TestConnect_VerifiesTheHostKey(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, client)
 		assert.ErrorContains(t, err, "failed to reach")
-		assert.Empty(t, prompt.hosts, "the fingerprint must not be asked before the server accepted the key")
-		assert.False(t, saveCalled, "nothing must be pinned for a server that did not accept the key")
+		assert.Empty(t, prompt.hosts, "no fingerprint must be asked when the server presented no key")
+		assert.False(t, saveCalled, "nothing must be pinned for a server that presented no key")
+	})
+
+	t.Run("when_the_key_is_not_accepted_on_an_unpinned_server_then_the_fingerprint_is_asked_first_and_the_key_stays_pinned", func(t *testing.T) {
+		t.Parallel()
+
+		// Given a server that accepts only its own client key, and an entry that
+		// presents the client key of a second server, so that the probe reads
+		// the host key but the verified connection cannot authenticate
+		s := sshxtest.New(t, nil)
+		other := sshxtest.New(t, nil)
+		entry := serverEntry(t, s, "root")
+		entry.KeyPath = other.ClientKeyFile()
+		var saved string
+		prompt := &fakePrompt{answer: true}
+
+		// When
+		client, err := sshx.Connect(context.Background(), sshx.Options{
+			Server: entry,
+			Prompt: prompt,
+			Save:   func(pinnedKey string) error { saved = pinnedKey; return nil },
+		})
+
+		// Then
+		require.Error(t, err)
+		assert.Nil(t, client)
+		assert.ErrorIs(t, err, sshx.ErrKeyNotAccepted, "the refusal of the key is reported after the question")
+		assert.ErrorContains(t, err, entry.KeyPath, "the error names the key file")
+		require.Len(t, prompt.hosts, 1, "the fingerprint is asked before the refusal is reported")
+		assert.Equal(t, s.HostKeyLine(), saved, "the key the user confirmed stays pinned")
 		assert.Zero(t, s.ExecCount())
 	})
 }

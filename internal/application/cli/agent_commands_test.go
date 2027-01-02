@@ -152,7 +152,7 @@ func sessionOptions(t *testing.T, agent *scriptAgent, extraServers ...string) (c
 
 	opts := cli.Options{
 		NewInventory: func() (domain.Inventory, error) { return inv, nil },
-		NewSession: func(_ context.Context, server domain.Server, _ func(pinnedKey string) error, _ sshx.FingerprintPrompt) (*cli.Session, error) {
+		NewSession: func(_ context.Context, server domain.Server, _ func(pinnedKey string) error, _ sshx.FingerprintPrompt, _ *sshx.Bootstrap) (*cli.Session, error) {
 			*opened = true
 			*openedFor = server
 

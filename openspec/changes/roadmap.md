@@ -121,9 +121,9 @@ Files on a server after deployment (planned in step 2):
 | Commands | Argument lists, never shell strings | Removes quoting and injection problems, locally and over SSH |
 | Names | `habapm` and `habapa` | Requested names: proxy manager and proxy agent |
 | Deploy command | `habapm agent deploy` | Distinguishes installing the agent from installing a component through the agent |
-| SSH access | Explicit connection settings only. No `~/.ssh/config`, no SSH agent, no passwords. Step 2b plans to ask for a password once, to install `habapm`'s key on a fresh server; the password is not kept | Predictable and self-contained. Reaching a server through another server is planned for step 4 |
-| Server identity | The server's key is confirmed once by the user and then pinned. A changed key is refused | Prevents connecting to the wrong machine after a rebuild or an attack |
-| Server key | One key pair for all servers, generated and kept by `habapm` (step 2b). `--key` selects another key | The public key can be chosen in a provider's panel before the server exists, and a key per server would only add finer revocation |
+| SSH access | Explicit connection settings only. No `~/.ssh/config`, no SSH agent. A password is asked for once to install `habapm`'s key on a fresh server (step 2b); the password is not kept | Predictable and self-contained. Reaching a server through another server is planned for step 4 |
+| Server identity | The server's key is confirmed once by the user and then pinned, before any credential is sent. A changed key is refused | Prevents connecting to the wrong machine after a rebuild or an attack |
+| Server key | One key pair for all servers, generated and kept by `habapm` as `id_ed25519` next to the server list (step 2b). `--key` selects another key | The public key can be chosen in a provider's panel before the server exists, and a key per server would only add finer revocation |
 | Privileges | Commands run as root. `sudo` without a password when the SSH user is not root | Installing software needs root |
 | Agent delivery | Embedded in `habapm`, gzip-compressed. `--agent-bin` overrides | Works when neither side can reach a download host. Manager and agent versions match by construction. Needs no release pipeline |
 | Server list | `<user config dir>/habapm/config.json`. Token in plain text, file readable by the user only | One small file, no database |
@@ -139,6 +139,9 @@ code:
 | Linux | `$XDG_CONFIG_HOME/habapm/config.json`, or `~/.config/habapm/config.json` |
 | macOS | `~/Library/Application Support/habapm/config.json` |
 | Windows | `%APPDATA%\habapm\config.json` |
+
+The key pair of `habapm` is kept in the same directory as the list, as
+`id_ed25519`.
 
 ### 2.4 Facts worth knowing
 
@@ -167,6 +170,25 @@ These were found while planning. They explain several of the decisions above.
 - A remote command can be ended by a signal. Then there is no exit status.
 - It reports an unknown host key and a changed host key as different errors, but
   its unknown-key error does not hand back the key that was presented.
+- The host-key callback runs right after the key exchange and before any
+  authentication. When it returns an error, the handshake ends with that error
+  and nothing else is sent. A connection with no authentication method
+  therefore reads the host key without sending a credential.
+- The client tries the `none` method first, then the first untried method of
+  the configuration that the server still allows, in the order of the list. So
+  the key is tried before the password, and a password is asked only when the
+  server refused the key and allows a password login.
+- A method whose callback returns an error counts as a failed attempt, and the
+  client moves on to the next method. It does not try a refused password again
+  on the same connection. The error surfaces only when no untried method is
+  left.
+- An authentication failure is returned as an error without a type, so the
+  error alone does not tell an authentication failure from a transport
+  failure. A client tells the failure cases apart by recording what it offered
+  and what it was asked, not by parsing error texts.
+- A server that allows no password login for the SSH user does not list the
+  password method. OpenSSH answers `publickey` alone for `root` when
+  `PermitRootLogin` is `prohibit-password`.
 - It offers `password` and `keyboard-interactive` authentication as two separate
   methods. A server can allow only one of them, so a client has to try both.
 
@@ -222,7 +244,7 @@ These were found while planning. They explain several of the decisions above.
 |---|---|---|---|---|
 | 1 | `add-habapa-agent` | Done, archived 2026-12-22 | The `habapa` binary: API, background jobs, `echo_ok` | |
 | 2 | `add-habapa-deploy` | Planned, pull request #4 open | `habapm agent deploy`, `agent exec`, `agent status`, SSH access, server list | Step 1 |
-| 2b | SSH bootstrap (working name `add-ssh-bootstrap`) | Not planned | A key pair kept by `habapm`, and a password asked for once to install it on a fresh server | Step 2 |
+| 2b | `add-ssh-bootstrap` | Planned, change open | A key pair kept by `habapm`, and a password asked for once to install it on a fresh server | Step 2 |
 | 3 | Agent recipes (working name `add-agent-recipes`) | Not planned | `habapm agent install docker` and `habapm agent install wireguard` | Step 2 |
 | 4 | Agent setups (working name `add-agent-setups`) | Not planned | `habapm agent setup site2site` and `habapm agent setup dumbproxy` | Step 3 and the data path design |
 | 5 | Local client (working name `add-habapm-client`) | Not planned | `habapm client start` | Step 4 |
@@ -280,9 +302,9 @@ key is chosen when the server is created. This step closes that gap:
  fresh VPS with a root password       provider panel, no password given
              |                                         |
              v                                         v
- habapm agent deploy web1             a command that prints the public key
-   --addr <ip>, no --key                      (name not decided)
-             |                                         |  paste it when the VPS is created
+ habapm agent deploy web1                       habapm key show
+   --addr <ip>, no --key                  paste it when the VPS is created
+             |                                         |
              v                                         |
  asks for the password (*)                             |
  installs the public key                               |
@@ -297,45 +319,45 @@ key is chosen when the server is created. This step closes that gap:
  (*) after the fingerprint has been confirmed
 ```
 
-Decisions:
+The change `add-ssh-bootstrap` plans this step. Its decisions:
 
-- **One key for all servers.** `habapm` generates it the first time it needs it
-  and keeps it in its own configuration directory, next to `config.json`. A
-  server entry records the path of that key when no `--key` is given. `--key`
-  still selects a key of the user's own.
-- **The password is asked for when there is no usable key.** With no `--key`,
-  `habapm` connects with its own key. If that key does not exist yet, or the
-  server does not accept it, `habapm` asks for the password and installs the
-  public key. With `--key`, a key the server does not accept is an error and
-  nothing is asked.
+- **One key for all servers.** `habapm` generates an `ed25519` pair the first
+  time it needs it and keeps the private key in the OpenSSH format as
+  `id_ed25519` next to `config.json`, readable by the user only, and never
+  replaces it. A server entry records the path of that key when no `--key` is
+  given. `--key` still selects a key of the user's own. `habapm key show`
+  prints the public key for a provider's panel; a notice about a generated
+  pair goes to the error stream, so that the standard output stays pasteable.
+- **The host key is read on a connection that sends no credential.** Its
+  host-key callback records the key and ends the handshake, and the connection
+  has no authentication method. The fingerprint question therefore comes
+  before any private key or password is sent, also with `--key`.
+- **The key is tried first and the password second, on one connection whose
+  host key was verified.** The password is asked only when the server refused
+  the key and allows a password login, through the `password` method and then
+  through `keyboard-interactive`, which get the same answer once per
+  connection. A refused password leads to a new connection, three attempts at
+  most. A server that allows neither is reported as such, with the advice to
+  choose the public key in the provider's panel.
+- **The key is installed as the SSH user, without `sudo`**, with `umask 077`,
+  and only when it is not in `authorized_keys` yet. The connection that
+  authenticated with the password is closed, and the deployment runs on a new
+  connection made with the key alone, so success is reported only once the key
+  works. A key that is still refused is reported with its possible causes.
+- **Only `agent deploy` bootstraps**, and only when the entry records the key
+  of `habapm` and there is a terminal to ask in. `agent exec` and `agent
+  status` report a refused key with a hint to deploy again.
 - **The password is typed in the terminal and is not kept.** It is not a
-  command-line flag and is not written anywhere. It is used once, to install the
-  public key.
+  command-line flag and is not written anywhere. It is used once, to install
+  the public key.
 - **Passwordless `sudo` is still required.** The SSH user must be `root` or be
   allowed to run `sudo` without a password. The password is never used for
   `sudo`. This is a known limitation.
 
-What follows from these and from step 2:
+Left to a later change:
 
-- The fingerprint is confirmed before the password is asked for, so the password
-  is only sent to a server whose key has been confirmed.
-- Without a terminal nothing can be asked, so the deployment fails there, as it
-  does for the fingerprint in step 2. The GUI (step 6) will need a dialog for
-  the password.
-- Success is reported only after `habapm` has connected again with the key.
-
-It will probably include:
-
-- A command that prints the public key, for users who choose the key in the
-  provider's panel when the VPS is created.
-- An `ed25519` key pair.
-
-To decide before planning:
-
-- The name of the command that prints the public key, and whether `habapm`
-  prints the public key when it generates the key.
-- Whether a later step should disable password login once the key works. It can
-  lock the user out, so this step leaves the `sshd` configuration alone.
+- Disabling password login once the key works. It can lock the user out, so
+  this step leaves the `sshd` configuration alone.
 
 ### Step 3: agent recipes
 

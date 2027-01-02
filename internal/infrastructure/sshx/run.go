@@ -44,6 +44,19 @@ func (c *Client) Run(ctx context.Context, argv []string) (domain.RunResult, erro
 	return result, runErr
 }
 
+// RunAsUser runs one command as the SSH user, without raising it with sudo.
+// It is the only command that runs without sudo: the installation of a
+// public key has to act as the user itself, because sudo may ask for a
+// password on the server and authorized_keys has to belong to that user.
+func (c *Client) RunAsUser(ctx context.Context, argv []string) (domain.RunResult, error) {
+	output, ended, err := c.exec(ctx, quoteArgs(argv), nil)
+	if err != nil {
+		return domain.RunResult{}, err
+	}
+
+	return reportResult(output, ended)
+}
+
 // buildCommand renders the argument list as one command string for the
 // remote shell. The decision to raise privileges is made for every command.
 // A command of a non-root user is prefixed with env LC_ALL=C sudo -n --. The
@@ -52,17 +65,23 @@ func (c *Client) Run(ctx context.Context, argv []string) (domain.RunResult, erro
 // would hide the refusal markers the client looks for. env is used because an
 // assignment in front of a command is not portable to every login shell.
 func buildCommand(user string, argv []string) string {
-	quoted := make([]string, len(argv))
-	for i, arg := range argv {
-		quoted[i] = shellQuote(arg)
-	}
-
-	command := strings.Join(quoted, " ")
+	command := quoteArgs(argv)
 	if user != "root" {
 		command = "env LC_ALL=C sudo -n -- " + command
 	}
 
 	return command
+}
+
+// quoteArgs quotes every argument for the remote shell, so that the shell
+// passes the argument list to the program unchanged.
+func quoteArgs(argv []string) string {
+	quoted := make([]string, len(argv))
+	for i, arg := range argv {
+		quoted[i] = shellQuote(arg)
+	}
+
+	return strings.Join(quoted, " ")
 }
 
 // reportResult turns the way the remote command ended into the result or an
